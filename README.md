@@ -1,5 +1,7 @@
 # Filevora for PHP
 
+Agents: read [AGENTS.md](AGENTS.md) first, then [docs/agents/README.md](docs/agents/README.md). Do not treat the TypeScript repository as the contract for this package. Feature status is in [docs/agents/capabilities.json](docs/agents/capabilities.json). Limits that are easy to over-claim are in [docs/agents/gaps.md](docs/agents/gaps.md).
+
 Filevora is a headless SDK for the file lifecycle: resumable upload, private storage, background derivatives, and short-lived delivery. This package is the PHP port of the TypeScript SDK. It runs inside your application. There is no Filevora account, API key, or hosted control plane.
 
 Your application keeps users, permissions, and business records. Filevora keeps bytes, versions, and processing jobs.
@@ -191,7 +193,7 @@ Paths are relative to `basePath`. `GET /health` is served only when `health` is 
 
 `POST /sessions/:id/complete` returns `{ "file": { ... } }`. Abort and delete return `{ "aborted": true }` and `{ "deleted": true }`.
 
-Progress prefers JSON when `Accept` contains `application/json`. SSE (`text/event-stream`) is available by polling `watchProgress` from your host if you stream the generator yourself. The route returns one JSON snapshot.
+`GET /files/:fileId/progress` returns one JSON snapshot. It does not stream Server-Sent Events. `watchProgress` is a PHP generator the host can poll.
 
 ## CLI
 
@@ -218,10 +220,14 @@ The suite uses a temporary directory, lite mode, and synchronous processing. It 
 
 ## Differences from the TypeScript package
 
-- The queue is Redis lists plus JSON job documents, or a filesystem queue when Redis is unset. It is not the BullMQ key layout.
-- `processing.mode = sync` still runs only when `env` is `test`, matching the TypeScript rule. Production uploads need `php bin/filevora worker`.
+The agent contract for those differences is [docs/agents/gaps.md](docs/agents/gaps.md). The short version:
+
+- The queue is Redis lists plus JSON job documents, or a filesystem queue when Redis is unset. It is not the BullMQ key layout. `config.queue.driver` still says `bullmq`.
+- `processing.mode = sync` runs only when `env` is `test`. Production uploads need `php bin/filevora worker`.
 - URL import in worker mode returns the asset while the download is queued. In sync mode the download finishes before the method returns, and the returned record is the one captured when the asset was created.
-- There is no React hook package. `Filevora\Client\UploadClient` uploads from PHP.
+- List tag, date, and description filters are parsed and then not applied. See [docs/agents/list.md](docs/agents/list.md).
+- There is no React package. `Filevora\Client\UploadClient` uploads from PHP.
 - The doctor runtime check is PHP `>= 8.2` (`php`), in place of the Node version check.
+- `FILEVORA_EXIF_STRIP` is accepted and not applied.
 
 License: MIT.

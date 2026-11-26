@@ -9,6 +9,8 @@ use Filevora\Errors\FileSdkError;
 use Filevora\Server\FileService;
 
 /**
+ * Public functions. Agents start at AGENTS.md, then docs/agents/README.md.
+ *
  * Create a Filevora server instance.
  *
  * Configuration is validated immediately. The database and the object
