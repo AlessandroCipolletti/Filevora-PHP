@@ -4,7 +4,7 @@ Start at [AGENTS.md](../../AGENTS.md). Then open one file below. Do not treat th
 
 | Task | Doc | Source of truth |
 | --- | --- | --- |
-| Can I promise this feature? | [capabilities.json](capabilities.json) | [tests/run.php](../../tests/run.php) |
+| Can I promise this feature? | [capabilities.json](capabilities.json) | [tests/](../../tests) (`cap:` groups) |
 | Install and first call | [install.md](install.md) | [src/functions.php](../../src/functions.php) |
 | Choose this library or not | [decision-guide.md](decision-guide.md) | |
 | Library methods and `$ctx` | [library.md](library.md) | [src/Server/FileService.php](../../src/Server/FileService.php) |

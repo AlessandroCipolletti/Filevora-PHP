@@ -1,48 +1,73 @@
 # Gaps agents must not paper over
 
-These are real differences from the TypeScript SDK and from a finished reading of the method names. Say them when a user asks. Do not implement around them unless the user asked for that change.
+These are real differences from the TypeScript SDK, and places where the PHP code is incomplete. Say them when a user asks. Do not implement around them unless the user asked for that change.
 
-## Queue
+## Queue and worker
 
-`config.queue.driver` is the string `bullmq`. The PHP worker does not read or write BullMQ keys. With `REDIS_URL` or `FILES_REDIS_URL`, jobs are a Redis list `filevora:queue:wait` and keys `filevora:job:{id}`. Without Redis, jobs are `{storageRoot}/.filevora/jobs/{id}.json`. The Redis client does not send `AUTH` when the URL contains a password.
+`config.queue.driver` is the string `bullmq` for parity with the TypeScript package. The PHP worker does not read or write BullMQ keys.
+
+With `REDIS_URL` or `FILES_REDIS_URL`, jobs are a Redis list `filevora:queue:wait` with keys `filevora:job:{id}`. The client is built in (RESP over a socket, [src/Worker/Queue.php](../../src/Worker/Queue.php)). It sends `AUTH` (user and password, or password only) and `SELECT` from the URL, and opens one connection per command. It does not support TLS (`rediss://`). `ext-redis` is not required and not used.
+
+Without Redis, jobs are `{storageRoot}/.filevora/jobs/{id}.json`, and each job is locked with `flock` while it is reserved. Live encoding progress and active FFmpeg runner PIDs live under `{storageRoot}/.filevora/progress/{fileId}.json` (or `filevora:progress:{fileId}` in Redis).
+
+When `processing.spawn` is `auto` or `on-demand` with filesystem storage, `FileService::ensureWorker()` writes `{storageRoot}/.filevora/worker-config.json` (`0600`), checks the heartbeat lease in `{storageRoot}/.filevora/worker-lease.json`, and spawns a detached background `php bin/filevora worker --detach --config=...` daemon so the HTTP request thread never blocks on encoding. In multi-node or S3/Redis production deployments, run `php bin/filevora worker` under systemd/Supervisor/Docker instead of relying on on-demand local spawning.
+
+`processing.shutdownGraceMs` is read and stored, but not enforced when stopping the worker loop: on SIGTERM or SIGINT the worker stops after the current job finishes. Cancelling an individual job via `cancelJob($jobId, $ctx)` marks the job `cancelled` and sends `SIGTERM` to any active FFmpeg child PID recorded for that file. See [src/Worker/Worker.php](../../src/Worker/Worker.php) and [src/Worker/Pipeline.php](../../src/Worker/Pipeline.php).
+
+`php bin/filevora worker --once` and `Worker::run(once: true)` drain the queue and exit. `--max-jobs=N` and `--max-idle-ms=M` bound worker runs. The default form loops until it is killed.
 
 ## Processing
 
 `processing.mode = sync` runs the job inside the caller and only when `env` is `test`. The returned job id is `inline_{fileId}_{type}`. A preset job outside sync mode uses `preset_{fileId}`.
 
-`createFromUrl` in sync mode downloads before returning, and the returned record is the snapshot taken when the asset row was created, so `uploadState` can still be `uploading`. In worker mode the method returns immediately and the download is a queued `import` job. The URL is stored in metadata as `filevoraImportUrl`.
+`createFromUrl` in sync mode downloads before it returns, and the returned record is read again after the download. In worker mode it returns right away with the queued snapshot, and the download is a queued `import` job that streams live byte progress. The URL is stored in metadata as `filevoraImportUrl`.
 
-`Pipeline::audioFile` stores `recipe_id` as `web-optimized` for audio presets.
+Image derivatives, `pdf.text`, and `normalize` load their input into memory. Large images and large PDFs can exhaust `memory_limit`. Video and audio run `ffmpeg` and `ffprobe` through `proc_open` with an argument array ([src/Processors/Media.php](../../src/Processors/Media.php)), never through a shell string, passing `-progress pipe:1 -nostats` so `out_time_us` updates live progress and ETA.
 
-## HTTP progress
+With S3, `openRead` and `openRange` download the object to a temporary file first. They then return a stream over that file. This is not a true network stream.
 
-`GET /files/:fileId/progress` returns one JSON object from `processingSnapshot`. It does not stream `text/event-stream`. `watchProgress` is a PHP generator the host can poll. Upload percentage in that snapshot is always `null`.
+## Progress
+
+`GET /files/:fileId/progress` negotiates by `Accept` header (and `?format=json`):
+
+- Default / `Accept: text/event-stream` (including browser `EventSource`): returns `200 text/event-stream; charset=utf-8` with `cache-control: no-store` and `x-accel-buffering: no`, streaming `data: {...}\n\n` snapshots via [src/Http/SseStream.php](../../src/Http/SseStream.php) until `phase` reaches `completed` or `failed`.
+- `Accept: application/json` or `?format=json`: returns a single `200 application/json` snapshot from `processingSnapshot`.
+
+Keep PHP's execution model in mind: under classic PHP-FPM, each open SSE request occupies one FPM worker process until encoding finishes or the client disconnects. When FPM worker slots are scarce and encodings are long, poll `GET /files/:fileId/progress` with `Accept: application/json` or pair uploads with signed webhooks (`upload.completed`, `processing.completed`, `processing.failed`, `transform.completed`).
+
+`percentage` and `etaMs` are populated during chunked HTTP uploads, remote URL imports (when `Content-Length` is known), and FFmpeg video/audio transcodes (when input duration is known via `ffprobe`). Image, PDF, and Office jobs emit state transitions (`queued` → `processing` → `completed` / `failed`) with `quiet: true` and `percentage: null`. Direct S3 uploads (`s3-presigned`, `s3-multipart`) have `uploadPercentage: null` because bytes go straight to S3.
 
 ## List and search
 
-`ListQuery::parse` accepts more keys than `rowMatches` applies. Applied today: `type`, `visibility`, `preset`, `status`, `filename` (case-insensitive substring), `sizeMin`, `sizeMax`. Not applied: `mime`, `q`, `tags`, `tagsAll`, `tagCategory`, `descriptionStatus`, `hasDescription`, `createdFrom`, `createdTo`, duration, width, height.
+`ListQuery::parse` accepts a fixed set of keys. [docs/agents/list.md](list.md) lists which keys change the result. Applied without any gate: `type`, `visibility`, `preset`, `status`, `filename`, `sizeMin`, `sizeMax`, `mime`, `createdFrom`, `createdTo`, `sort`, `order`, `limit`, and `cursor`.
 
-`tags`, `tagsAll`, `tagCategory`, `q`, `descriptionStatus`, and `hasDescription` throw `LIST_QUERY_INVALID` unless metadata mode is `stored` and `FILEVORA_GEMINI_API_KEY` is set. After that check they still do not filter rows.
+`q`, `tags`, `tagsAll`, `tagCategory`, `descriptionStatus`, and `hasDescription` are applied only in stored mode with `FILEVORA_GEMINI_API_KEY` set. Without both, they throw `LIST_QUERY_INVALID`. No test covers the applied path, because it needs a Gemini key. Treat them as `partial`.
 
-`semanticSearch` returns `nextCursor` as base64url JSON `{"v":1,"id":"..."}`. The method does not read a cursor from the request, so the next page is not implemented. There is no fingerprint or score-micros continuation.
+Duration, width, and height query keys are not parsed.
+
+`semanticSearch` returns `nextCursor`, but it does not read a cursor from the request. The second page cannot be fetched. Score-based pagination is not implemented. It needs stored mode and a Gemini key, and no test covers it.
 
 Lite mode does not persist tags. `putEmbedding` throws `DESCRIPTION_REQUIRES_DATABASE`.
 
 ## Safety
 
-`safety.exif` defaults to `gps` in config. No code strips JPEG APP1 or PNG eXIf. `Images::orient` rotates JPEG orientations 3, 6, and 8 only.
+`safety.exif` defaults to `gps` in config, and `FILEVORA_EXIF_STRIP` is stored on the config. No code strips JPEG APP1 or PNG eXIf metadata. `Images::orient` only reads the EXIF orientation and rotates JPEG orientations 3, 6, and 8. Do not say that GPS data is removed.
 
-Doctor's `scanner` check always passes. It does not open a TCP connection to ClamAV.
+Doctor's `scanner` check always passes. It does not open a TCP connection to ClamAV. ClamAV scanning (`FILEVORA_MALWARE_SCAN=clamav`) is implemented in [src/Safety/Scanner.php](../../src/Safety/Scanner.php) and is not covered by a test.
 
-`Cleanup::orphans` returns an empty list. The retention sweep does not delete unreferenced objects.
+`Cleanup::orphans` returns an empty list. The retention sweep deletes expired assets only. It does not delete unreferenced objects.
 
 ## Runtime and adapters
 
-`Config::detectRuntime` returns `long-running`. It does not look at serverless environment variables.
+`Config::detectRuntime` always returns `long-running`. It does not look at serverless environment variables.
 
-There is no React, Next.js, Express, Fastify, or Hono package. Mount `createFilesHandler` from the host. `Filevora\Client\UploadClient` uploads from PHP over HTTP.
+There is no React, Next.js, Express, Fastify, or Hono package. Mount `createFilesHandler` from the host through PSR-7. `Filevora\Client\UploadClient` uploads from PHP over HTTP.
 
 MCP (`php bin/filevora mcp`) answers `initialize`, `tools/list`, and `tools/call` for `manifest_lookup`, `validate_config`, and `doctor`. It has no `list_files` tool.
+
+## Static analysis
+
+PHPStan runs at level 5 with no baseline, and `composer stan` is clean at that level. Level 6 is not clean. It reports about 148 `missingType.iterableValue` findings on array docblocks, and one `missingType.property` on `FileSdkError::$code`. That property cannot be typed on PHP 8.5, because `Exception::$code` cannot be redeclared with a type. These are documented debt, not suppressed.
 
 ## Delivery and storage details that are easy to get wrong
 

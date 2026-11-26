@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace Filevora\Storage;
 
-use Filevora\Support;
+use GuzzleHttp\Psr7\LimitStream;
+use GuzzleHttp\Psr7\Stream;
+use Psr\Http\Message\StreamInterface;
 
+/** Local disk. Writes go to a partial file first and are renamed into place. */
 final class FilesystemStorage implements Storage
 {
     public function __construct(private string $root)
@@ -26,18 +29,50 @@ final class FilesystemStorage implements Storage
     public function putObject(string $key, string $body, ?string $contentType = null): array
     {
         $full = $this->path($key);
-        $tmp = $full . '.partial-' . getmypid() . '-' . bin2hex(random_bytes(4));
+        $tmp = $this->partial($full);
         if (file_put_contents($tmp, $body) === false) {
-            throw \Filevora\fail('STORAGE_UNAVAILABLE');
-        }
-        chmod($tmp, 0600);
-        if (!rename($tmp, $full)) {
             @unlink($tmp);
             throw \Filevora\fail('STORAGE_UNAVAILABLE');
         }
+        $this->publish($tmp, $full);
         $sum = hash('sha256', $body);
 
         return ['key' => $key, 'bytes' => strlen($body), 'etag' => $sum, 'checksum' => $sum];
+    }
+
+    public function putObjectFile(string $key, string $path, string $contentType): array
+    {
+        $full = $this->path($key);
+        $tmp = $this->partial($full);
+        if (!copy($path, $tmp)) {
+            @unlink($tmp);
+            throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        }
+        $this->publish($tmp, $full);
+        $sum = hash_file('sha256', $full);
+
+        return ['key' => $key, 'bytes' => (int) filesize($full), 'etag' => $sum, 'checksum' => $sum];
+    }
+
+    public function putObjectStream(string $key, StreamInterface $stream, string $contentType): array
+    {
+        $full = $this->path($key);
+        $tmp = $this->partial($full);
+        $out = fopen($tmp, 'wb');
+        if ($out === false) {
+            throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        }
+        try {
+            $copied = Streams::copy($stream, $out);
+        } catch (\RuntimeException) {
+            fclose($out);
+            @unlink($tmp);
+            throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        }
+        fclose($out);
+        $this->publish($tmp, $full);
+
+        return ['key' => $key, 'bytes' => $copied['bytes'], 'etag' => $copied['sha256'], 'checksum' => $copied['sha256']];
     }
 
     public function getObject(string $key): string
@@ -49,6 +84,43 @@ final class FilesystemStorage implements Storage
         }
 
         return $body;
+    }
+
+    public function getObjectToFile(string $key, string $path): int
+    {
+        $full = $this->path($key, false);
+        if (!copy($full, $path)) {
+            throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        }
+
+        return (int) filesize($path);
+    }
+
+    public function openRead(string $key): StreamInterface
+    {
+        return new Stream($this->handle($key));
+    }
+
+    public function openRange(string $key, int $start, int $length): StreamInterface
+    {
+        $fh = $this->handle($key);
+        if (fseek($fh, $start) !== 0) {
+            fclose($fh);
+            throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        }
+        // The stream is already at $start, so LimitStream does not seek.
+        return new LimitStream(new Stream($fh), $length, $start);
+    }
+
+    /** @return resource */
+    private function handle(string $key): mixed
+    {
+        $fh = @fopen($this->path($key, false), 'rb');
+        if ($fh === false) {
+            throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        }
+
+        return $fh;
     }
 
     public function headObject(string $key): ?array
@@ -79,11 +151,7 @@ final class FilesystemStorage implements Storage
 
     public function getObjectRange(string $key, int $start, int $end): string
     {
-        $full = $this->path($key, false);
-        $fh = fopen($full, 'rb');
-        if ($fh === false) {
-            throw \Filevora\fail('STORAGE_UNAVAILABLE');
-        }
+        $fh = $this->handle($key);
         fseek($fh, $start);
         $data = stream_get_contents($fh, $end - $start + 1);
         fclose($fh);
@@ -122,7 +190,7 @@ final class FilesystemStorage implements Storage
         return $out;
     }
 
-    public function localPath(string $key): ?string
+    public function localPath(string $key): string
     {
         return $this->path($key, false);
     }
@@ -130,38 +198,28 @@ final class FilesystemStorage implements Storage
     public function concat(array $keys, string $destKey, string $contentType): array
     {
         $dest = $this->path($destKey);
-        $tmp = $dest . '.partial-' . getmypid() . '-' . bin2hex(random_bytes(4));
+        $tmp = $this->partial($dest);
         $out = fopen($tmp, 'wb');
         if ($out === false) {
             throw \Filevora\fail('STORAGE_UNAVAILABLE');
         }
-        $ctx = hash_init('sha256');
         $bytes = 0;
-        foreach ($keys as $key) {
-            $in = fopen($this->path($key, false), 'rb');
-            if ($in === false) {
-                fclose($out);
-                @unlink($tmp);
-                throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        try {
+            foreach ($keys as $key) {
+                $in = $this->openRead($key);
+                $copied = Streams::copy($in, $out);
+                $in->close();
+                $bytes += $copied['bytes'];
             }
-            while (!feof($in)) {
-                $chunk = fread($in, 1024 * 1024);
-                if ($chunk === false || $chunk === '') {
-                    break;
-                }
-                hash_update($ctx, $chunk);
-                fwrite($out, $chunk);
-                $bytes += strlen($chunk);
-            }
-            fclose($in);
+        } catch (\Throwable $error) {
+            fclose($out);
+            @unlink($tmp);
+
+            throw $error instanceof \Filevora\Errors\FileSdkError ? $error : \Filevora\fail('STORAGE_UNAVAILABLE');
         }
         fclose($out);
-        chmod($tmp, 0600);
-        if (!rename($tmp, $dest)) {
-            @unlink($tmp);
-            throw \Filevora\fail('STORAGE_UNAVAILABLE');
-        }
-        $sum = hash_final($ctx);
+        $this->publish($tmp, $dest);
+        $sum = hash_file('sha256', $dest);
 
         return ['key' => $destKey, 'bytes' => $bytes, 'etag' => $sum, 'checksum' => $sum];
     }
@@ -173,6 +231,20 @@ final class FilesystemStorage implements Storage
     public function root(): string
     {
         return $this->ensureRoot();
+    }
+
+    private function partial(string $full): string
+    {
+        return $full . '.partial-' . getmypid() . '-' . bin2hex(random_bytes(4));
+    }
+
+    private function publish(string $tmp, string $full): void
+    {
+        chmod($tmp, 0600);
+        if (!rename($tmp, $full)) {
+            @unlink($tmp);
+            throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        }
     }
 
     private function path(string $key, bool $create = true): string

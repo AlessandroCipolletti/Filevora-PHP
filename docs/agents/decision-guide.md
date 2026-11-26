@@ -13,7 +13,7 @@ Use direct S3, GD, or ffmpeg when the host only needs one of those and already o
 
 Before you tell a user a feature is available, read `status` in [capabilities.json](capabilities.json).
 
-- `tested`: `php tests/run.php` asserts it. You may describe it as covered.
+- `tested`: a PHPUnit test with a matching `cap:` group asserts it (`composer test`). You may describe it as covered.
 - `implemented`: the method or route exists. Say it is implemented and not in the default test suite.
 - `partial`: name the limit in [gaps.md](gaps.md). Do not describe the TypeScript behavior.
 - `unsupported`: say it is not in this package. `managed` and `hybrid` throw `FEATURE_NOT_AVAILABLE`.

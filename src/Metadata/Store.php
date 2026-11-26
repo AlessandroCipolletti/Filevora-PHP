@@ -28,6 +28,9 @@ interface Store
     /** @return array<string, mixed>|null */
     public function sessionByIdempotency(string $tenantId, string $key): ?array;
 
+    /** The upload session attached to an asset, if any. @return array<string, mixed>|null */
+    public function sessionForFile(string $fileId): ?array;
+
     /** @param array<string, mixed> $session */
     public function saveSession(array $session): void;
 

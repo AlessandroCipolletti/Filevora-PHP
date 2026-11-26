@@ -23,7 +23,6 @@ final class FileSdkError extends \RuntimeException implements \JsonSerializable
     ) {
         parent::__construct($message);
         $this->code = $code;
-        $this->name();
     }
 
     public function name(): string
@@ -36,7 +35,7 @@ final class FileSdkError extends \RuntimeException implements \JsonSerializable
     {
         $spec = Catalog::get($code);
         $context = null;
-        if (isset($extras['context']) && is_array($extras['context'])) {
+        if (isset($extras['context'])) {
             $redacted = Support::redactValue($extras['context']);
             $context = is_array($redacted) ? $redacted : null;
         }

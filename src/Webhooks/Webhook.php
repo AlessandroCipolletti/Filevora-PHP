@@ -4,8 +4,12 @@ declare(strict_types=1);
 
 namespace Filevora\Webhooks;
 
+use Filevora\Http\CurlClient;
 use Filevora\Remote\Remote;
 use Filevora\Support;
+use GuzzleHttp\Psr7\Request;
+use Psr\Http\Client\ClientExceptionInterface;
+use Psr\Http\Client\ClientInterface;
 
 final class Webhook
 {
@@ -44,42 +48,34 @@ final class Webhook
         }
     }
 
-    public static function post(string $url, string $secret, string $event, string $body): bool
+    /**
+     * Signs and posts one event. Signature: sha256= + HMAC-SHA256 of "{timestamp}.{body}".
+     * Redirects are not followed.
+     */
+    public static function post(string $url, string $secret, string $event, string $body, ?ClientInterface $http = null): bool
     {
-        if (!function_exists('curl_init')) {
-            return false;
-        }
+        $http ??= new CurlClient(20, 10);
         $timestamp = (string) time();
         $signature = 'sha256=' . hash_hmac('sha256', $timestamp . '.' . $body, $secret);
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => $body,
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_FOLLOWLOCATION => false,
-            CURLOPT_TIMEOUT => 20,
-            CURLOPT_HTTPHEADER => [
-                'content-type: application/json',
-                'x-filevora-event: ' . $event,
-                'x-filevora-timestamp: ' . $timestamp,
-                'x-filevora-signature: ' . $signature,
-            ],
-        ]);
-        curl_exec($ch);
-        $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        $err = curl_errno($ch);
-        curl_close($ch);
-        if ($err !== 0) {
+        $request = new Request('POST', $url, [
+            'content-type' => 'application/json',
+            'x-filevora-event' => $event,
+            'x-filevora-timestamp' => $timestamp,
+            'x-filevora-signature' => $signature,
+        ], $body);
+        try {
+            $status = $http->sendRequest($request)->getStatusCode();
+        } catch (ClientExceptionInterface) {
             throw \Filevora\fail('STORAGE_UNAVAILABLE', ['message' => 'The webhook request failed.', 'retryable' => true]);
         }
         if ($status === 429 || $status >= 500) {
             throw \Filevora\fail('STORAGE_UNAVAILABLE', ['message' => 'The webhook endpoint returned ' . $status . '.', 'retryable' => true]);
         }
-        if ($status >= 300 && $status <= 499) {
+        if ($status >= 300) {
             throw \Filevora\fail('WEBHOOK_REJECTED', ['message' => 'The webhook endpoint returned ' . $status . '.']);
         }
 
-        return $status >= 200 && $status < 300;
+        return $status >= 200;
     }
 
     /** @param array<string, mixed> $event */

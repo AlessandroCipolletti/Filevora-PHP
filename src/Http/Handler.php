@@ -7,78 +7,26 @@ namespace Filevora\Http;
 use Filevora\Errors\FileSdkError;
 use Filevora\Server\FileService;
 use Filevora\Support;
-
-final class Request
-{
-    /** @param array<string, string> $headers @param array<string, mixed> $query */
-    public function __construct(
-        public readonly string $method,
-        public readonly string $path,
-        public readonly array $headers,
-        public readonly string $body,
-        public readonly array $query,
-    ) {
-    }
-
-    public static function fromGlobals(): self
-    {
-        $headers = [];
-        foreach ($_SERVER as $key => $value) {
-            if (!is_string($key) || !is_string($value)) {
-                continue;
-            }
-            if (str_starts_with($key, 'HTTP_')) {
-                $name = strtolower(str_replace('_', '-', substr($key, 5)));
-                $headers[$name] = $value;
-            }
-        }
-        if (isset($_SERVER['CONTENT_TYPE'])) {
-            $headers['content-type'] = (string) $_SERVER['CONTENT_TYPE'];
-        }
-        $uri = (string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH) ?: '/');
-
-        return new self(
-            strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')),
-            $uri,
-            $headers,
-            (string) file_get_contents('php://input'),
-            $_GET,
-        );
-    }
-
-    public function header(string $name): ?string
-    {
-        return $this->headers[strtolower($name)] ?? null;
-    }
-}
-
-final class Response
-{
-    /** @param array<string, string> $headers */
-    public function __construct(
-        public readonly int $status,
-        public readonly array $headers,
-        public readonly string $body,
-    ) {
-    }
-
-    public function send(): void
-    {
-        http_response_code($this->status);
-        foreach ($this->headers as $name => $value) {
-            header($name . ': ' . $value);
-        }
-        echo $this->body;
-    }
-}
+use GuzzleHttp\Psr7\Response;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
+use Psr\Http\Message\StreamInterface;
+use Psr\Http\Server\RequestHandlerInterface;
 
 /**
- * HTTP adapter. The host authenticates the caller. ownerId and tenantId in the
- * body are ignored.
+ * PSR-15 HTTP adapter. The host authenticates the caller. ownerId and tenantId in the
+ * body are ignored. Request and response bodies are PSR-7 streams, so uploaded parts and
+ * downloads move through without being held in memory.
+ *
+ * Options: files, authenticate(ServerRequestInterface): ?array, authorize(array): bool,
+ * policy(ServerRequestInterface): ?array, basePath, health.
  */
-final class Handler
+final class Handler implements RequestHandlerInterface
 {
-    /** @param array{files:FileService,authenticate:callable,authorize:callable,policy:callable,basePath?:string,health?:bool|array{path?:string}} $options */
+    /** JSON bodies above this size are refused. Part uploads are not JSON and are streamed. */
+    private const JSON_LIMIT = 1_000_000;
+
+    /** @param array<string, mixed> $options See the class docblock for the keys. */
     public function __construct(private array $options)
     {
         foreach (['files', 'authenticate', 'authorize', 'policy'] as $key) {
@@ -88,7 +36,7 @@ final class Handler
         }
     }
 
-    public function handle(Request $request): Response
+    public function handle(ServerRequestInterface $request): ResponseInterface
     {
         try {
             return $this->dispatch($request);
@@ -102,39 +50,41 @@ final class Handler
         }
     }
 
-    public function serve(Request $request): void
+    /** Builds the request from PHP globals, handles it, and writes the response. */
+    public function serveGlobals(): void
     {
-        $this->handle($request)->send();
+        Emitter::emit($this->handle(\GuzzleHttp\Psr7\ServerRequest::fromGlobals()));
     }
 
-    private function dispatch(Request $request): Response
+    private function dispatch(ServerRequestInterface $request): ResponseInterface
     {
         $base = rtrim((string) ($this->options['basePath'] ?? ''), '/');
-        $path = $request->path;
+        $path = $request->getUri()->getPath();
         if ($base !== '' && ($path === $base || str_starts_with($path, $base . '/'))) {
             $path = substr($path, strlen($base));
             if ($path === '') {
                 $path = '/';
             }
         }
+        $method = $request->getMethod();
         $health = $this->options['health'] ?? false;
         $healthPath = $health === true ? '/health' : (is_array($health) ? (string) ($health['path'] ?? '/health') : null);
-        if ($healthPath !== null && $request->method === 'GET' && $path === $healthPath) {
+        if ($healthPath !== null && $method === 'GET' && $path === $healthPath) {
             $report = $this->files()->doctor();
 
             return $this->json($report['ok'] ? 200 : 503, $report, Support::createId('req'));
         }
-        if ($request->method === 'GET' && preg_match('#^/content/(.+)$#', $path, $match)) {
+        if ($method === 'GET' && preg_match('#^/content/(.+)$#', $path, $match)) {
             return $this->content($request, rawurldecode($match[1]));
         }
-        if ($request->method === 'GET' && preg_match('#^/public/([^/]+)/([^/]+)$#', $path, $match)) {
+        if ($method === 'GET' && preg_match('#^/public/([^/]+)/([^/]+)$#', $path, $match)) {
             return $this->publicFile($request, rawurldecode($match[1]), rawurldecode($match[2]));
         }
         $principal = ($this->options['authenticate'])($request);
         if (!is_array($principal) || empty($principal['id']) || empty($principal['tenantId'])) {
             throw \Filevora\fail('UNAUTHORIZED');
         }
-        $route = $this->match($request->method, $path);
+        $route = $this->match($method, $path);
         if ($route === null) {
             throw \Filevora\fail('NOT_FOUND');
         }
@@ -154,27 +104,29 @@ final class Handler
     }
 
     /** @param array{name:string,operation:string,params:array<string,string>} $route @param array<string, mixed> $ctx */
-    private function invoke(array $route, Request $request, array $ctx): Response
+    private function invoke(array $route, ServerRequestInterface $request, array $ctx): ResponseInterface
     {
         $files = $this->files();
         $json = $this->jsonBody($request);
-        $origin = $this->origin($request);
-        $base = rtrim((string) ($this->options['basePath'] ?? ''), '/');
-        $baseUrl = $origin . $base;
+        $baseUrl = $this->origin($request) . rtrim((string) ($this->options['basePath'] ?? ''), '/');
         $id = $route['params']['fileId'] ?? ($route['params']['sessionId'] ?? ($route['params']['assetId'] ?? ''));
+        $query = $request->getQueryParams();
+        if ($route['name'] === 'progress') {
+            return $this->progress($request, $files, $id, $ctx, $baseUrl);
+        }
         $result = match ($route['name']) {
             'create-session' => $this->createSession($files, $json, $ctx, $baseUrl),
             'get-session' => $files->getUploadSession($route['params']['sessionId'], $ctx),
-            'write-part' => $files->writePart($route['params']['sessionId'], (int) $route['params']['partNumber'], $request->body, $ctx),
+            'write-part' => $files->writePart($route['params']['sessionId'], (int) $route['params']['partNumber'], $request->getBody(), $ctx),
             'complete' => ['file' => $files->completeUpload($route['params']['sessionId'], $json, $ctx)],
             'abort' => $this->sideEffect(fn () => $files->abortUpload($route['params']['sessionId'], $ctx), ['aborted' => true]),
-            'assets' => $files->listAssetIds($request->query, $ctx),
+            'assets' => $files->listAssetIds($query, $ctx),
             'cleanup' => $files->retentionSweep(['dryRun' => ($json['dryRun'] ?? false) === true], $ctx),
             'from-url' => $files->createFromUrl($json, $ctx),
             'batch' => ['assets' => $files->getMany(is_array($json['assetIds'] ?? null) ? $json['assetIds'] : [], $ctx)],
-            'list' => $files->list($request->query, $ctx),
+            'list' => $files->list($query, $ctx),
             'semantic-search' => $files->semanticSearch($json, $ctx),
-            'get' => $files->get($id, $ctx, ['detailed' => $files->config['metadata']['mode'] === 'stored' || ($request->query['detailed'] ?? '') === 'true']),
+            'get' => $files->get($id, $ctx, ['detailed' => $files->config['metadata']['mode'] === 'stored' || ($query['detailed'] ?? '') === 'true']),
             'delete' => $this->sideEffect(fn () => $files->delete($id, $ctx), ['deleted' => true]),
             'versions' => $files->getDeliveryUrls($id, ['baseUrl' => $baseUrl], $ctx),
             'direct' => $files->createDirectUpload($json, $ctx),
@@ -183,7 +135,6 @@ final class Handler
             'split' => $files->splitPdf($id, $this->ranges($json['ranges'] ?? []), $ctx, $json['describe'] ?? null),
             'describe' => $files->describeAsset($id, $ctx),
             'transform' => $files->transform($id, $json, $ctx),
-            'progress' => $files->processingSnapshot($id, $ctx, ['baseUrl' => $baseUrl]),
             'delivery' => $files->getDeliveryUrls($id, [
                 'baseUrl' => $baseUrl,
                 'expiresInSeconds' => isset($json['expiresInSeconds']) ? (int) $json['expiresInSeconds'] : null,
@@ -192,23 +143,14 @@ final class Handler
             'revoke' => $files->revokeUrls($id, $ctx),
             default => throw \Filevora\fail('NOT_FOUND'),
         };
-        if ($route['name'] === 'abort') {
-            $result = ['aborted' => true];
-        }
-        if ($route['name'] === 'delete') {
-            $result = ['deleted' => true];
-        }
         $status = match ($route['name']) {
             'create-session', 'direct' => 201,
             'from-url', 'merge', 'split', 'describe', 'transform' => 202,
             default => 200,
         };
         $response = $this->json($status, $result, Support::createId('req'));
-        if ($route['name'] === 'write-part' && is_array($result) && isset($result['etag'])) {
-            $headers = $response->headers;
-            $headers['etag'] = (string) $result['etag'];
-
-            return new Response($response->status, $headers, $response->body);
+        if ($route['name'] === 'write-part' && isset($result['etag'])) {
+            $response = $response->withHeader('etag', (string) $result['etag']);
         }
 
         return $response;
@@ -220,6 +162,42 @@ final class Handler
         $fn();
 
         return $body;
+    }
+
+    /**
+     * Serves `GET /files/:fileId/progress`.
+     *
+     * Content negotiation matches the TypeScript SDK:
+     * - `Accept: application/json` (or `?format=json`) returns a single JSON snapshot.
+     * - Otherwise (`EventSource` / `Accept: text/event-stream` / default) streams
+     *   Server-Sent Events (`data: {...}\n\n`) until a terminal state is reached.
+     *
+     * @param array<string, mixed> $ctx
+     */
+    private function progress(ServerRequestInterface $request, FileService $files, string $fileId, array $ctx, string $baseUrl): ResponseInterface
+    {
+        $requestId = Support::createId('req');
+        $accept = strtolower($request->getHeaderLine('accept'));
+        $query = $request->getQueryParams();
+        if (str_contains($accept, 'application/json') || ($query['format'] ?? '') === 'json') {
+            return $this->json(200, $files->processingSnapshot($fileId, $ctx, ['baseUrl' => $baseUrl]), $requestId);
+        }
+        // Validate asset ownership upfront so 404/403 returns JSON before opening SSE headers.
+        $files->get($fileId, $ctx);
+        $intervalMs = isset($query['intervalMs']) && is_numeric($query['intervalMs'])
+            ? max(20, min(5000, (int) $query['intervalMs']))
+            : 100;
+        $stream = new SseStream(
+            $files->watchProgress($fileId, $ctx, ['baseUrl' => $baseUrl, 'intervalMs' => $intervalMs]),
+            ($files->config['env'] ?? '') === 'test',
+        );
+
+        return new Response(200, [
+            'content-type' => 'text/event-stream; charset=utf-8',
+            'cache-control' => 'no-store',
+            'x-accel-buffering' => 'no',
+            'x-request-id' => $requestId,
+        ], $stream);
     }
 
     /** @param array<string, mixed> $json @param array<string, mixed> $ctx */
@@ -238,16 +216,14 @@ final class Handler
         ];
     }
 
-    private function content(Request $request, string $token): Response
+    private function content(ServerRequestInterface $request, string $token): ResponseInterface
     {
-        $range = $this->range($request);
-        $ip = $this->ip($request);
-        $opened = $this->files()->openOriginal($token, $range, $ip);
+        $opened = $this->files()->openOriginal($token, $this->range($request), $this->ip($request));
 
         return $this->bytes($opened, 'attachment', 'private, no-store');
     }
 
-    private function publicFile(Request $request, string $assetId, string $version): Response
+    private function publicFile(ServerRequestInterface $request, string $assetId, string $version): ResponseInterface
     {
         $opened = $this->files()->openPublic($assetId, $version, $this->range($request));
 
@@ -255,7 +231,7 @@ final class Handler
     }
 
     /** @param array<string, mixed> $opened */
-    private function bytes(array $opened, string $disposition, string $cache): Response
+    private function bytes(array $opened, string $disposition, string $cache): ResponseInterface
     {
         $name = str_replace('"', '', (string) $opened['fileName']);
         $headers = [
@@ -270,15 +246,16 @@ final class Handler
         if (($opened['status'] ?? 200) === 206) {
             $headers['content-range'] = 'bytes ' . $opened['start'] . '-' . $opened['end'] . '/' . $opened['total'];
         }
+        $body = $opened['body'];
 
-        return new Response((int) $opened['status'], $headers, (string) $opened['body']);
+        return new Response((int) $opened['status'], $headers, $body instanceof StreamInterface ? $body : (string) $body);
     }
 
     /** @return array{start:int,end?:int}|null */
-    private function range(Request $request): ?array
+    private function range(ServerRequestInterface $request): ?array
     {
-        $header = $request->header('range');
-        if ($header === null || $header === '') {
+        $header = $this->header($request, 'range');
+        if ($header === null) {
             return null;
         }
         if (!preg_match('/^bytes=(\d+)-(\d*)$/', $header, $match)) {
@@ -292,14 +269,14 @@ final class Handler
         return $range;
     }
 
-    private function ip(Request $request): ?string
+    private function ip(ServerRequestInterface $request): ?string
     {
-        $forwarded = $request->header('x-forwarded-for');
-        if ($forwarded) {
+        $forwarded = $this->header($request, 'x-forwarded-for');
+        if ($forwarded !== null) {
             return trim(explode(',', $forwarded)[0]);
         }
 
-        return $request->header('x-real-ip');
+        return $this->header($request, 'x-real-ip');
     }
 
     /** @return array{name:string,operation:string,params:array<string,string>}|null */
@@ -364,22 +341,27 @@ final class Handler
         ], $rows);
     }
 
-    /** @return array<string, mixed> */
-    private function jsonBody(Request $request): array
+    /**
+     * Reads a JSON body of at most JSON_LIMIT bytes. Methods without a JSON body and
+     * PUT part uploads return an empty array, so their stream is left untouched.
+     *
+     * @return array<string, mixed>
+     */
+    private function jsonBody(ServerRequestInterface $request): array
     {
-        if ($request->method === 'GET' || $request->method === 'DELETE' || $request->body === '') {
+        if (in_array($request->getMethod(), ['GET', 'DELETE', 'PUT'], true)) {
             return [];
         }
-        if (strlen($request->body) > 1_000_000 && !str_contains((string) $request->header('content-type'), 'octet-stream')) {
-            if (!str_starts_with($request->path, '/sessions/')) {
-                throw \Filevora\fail('FILE_TOO_LARGE');
-            }
+        $body = $request->getBody();
+        $raw = $body->read(self::JSON_LIMIT + 1);
+        if (strlen($raw) > self::JSON_LIMIT) {
+            throw \Filevora\fail('FILE_TOO_LARGE');
         }
-        if ($request->method === 'PUT') {
+        if ($raw === '') {
             return [];
         }
         try {
-            $decoded = json_decode($request->body, true, 512, JSON_THROW_ON_ERROR);
+            $decoded = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
         } catch (\JsonException) {
             throw \Filevora\fail('INVALID_CONFIG', ['message' => 'The request body is not JSON.']);
         }
@@ -412,7 +394,7 @@ final class Handler
         return $out;
     }
 
-    private function origin(Request $request): string
+    private function origin(ServerRequestInterface $request): string
     {
         $configured = $this->files()->config['publicBaseUrl'] ?? null;
         if (is_string($configured) && $configured !== '') {
@@ -421,14 +403,21 @@ final class Handler
                 return $parts['scheme'] . '://' . $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '');
             }
         }
-        $proto = $request->header('x-forwarded-proto') ?? 'http';
-        $host = $request->header('host') ?? 'localhost';
+        $proto = $this->header($request, 'x-forwarded-proto') ?? 'http';
+        $host = $this->header($request, 'host') ?? 'localhost';
 
         return $proto . '://' . $host;
     }
 
+    private function header(ServerRequestInterface $request, string $name): ?string
+    {
+        $value = $request->getHeaderLine($name);
+
+        return $value === '' ? null : $value;
+    }
+
     /** @param array<string, mixed> $body */
-    private function json(int $status, array $body, string $requestId): Response
+    private function json(int $status, array $body, string $requestId): ResponseInterface
     {
         return new Response($status, [
             'content-type' => 'application/json; charset=utf-8',

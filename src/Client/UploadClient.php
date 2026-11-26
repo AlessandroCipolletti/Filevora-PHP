@@ -5,8 +5,8 @@ declare(strict_types=1);
 namespace Filevora\Client;
 
 /**
- * Server-side upload client for a Filevora HTTP endpoint.
- * This is the PHP stand-in for the browser client.
+ * Server-side upload and progress client for a Filevora HTTP endpoint.
+ * This is the PHP counterpart to the browser upload & SSE progress client.
  */
 final class UploadClient
 {
@@ -54,7 +54,75 @@ final class UploadClient
         return $this->json('POST', '/files/' . rawurlencode($assetId) . '/transform', $body);
     }
 
-    /** @param array<string, mixed> $body */
+    /** Fetches a single JSON progress snapshot (`Accept: application/json`). */
+    /** @return array<string, mixed> */
+    public function progress(string $fileId): array
+    {
+        $raw = $this->request('GET', '/files/' . rawurlencode($fileId) . '/progress', '', 'application/json', ['accept' => 'application/json']);
+        $decoded = json_decode($raw, true);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /**
+     * Streams Server-Sent Events from `GET /files/{fileId}/progress` until a
+     * terminal event arrives or the stream closes.
+     *
+     * @param callable(array<string, mixed>): void $onEvent
+     */
+    public function watchProgress(string $fileId, callable $onEvent): void
+    {
+        if (!function_exists('curl_init')) {
+            throw new \RuntimeException('The upload client requires the curl extension.');
+        }
+        $headers = ['accept: text/event-stream'];
+        foreach ($this->options['headers'] ?? [] as $name => $value) {
+            $headers[] = $name . ': ' . $value;
+        }
+        $buffer = '';
+        $done = false;
+        $ch = curl_init(rtrim($this->options['endpoint'], '/') . '/files/' . rawurlencode($fileId) . '/progress');
+        curl_setopt_array($ch, [
+            CURLOPT_HTTPHEADER => $headers,
+            CURLOPT_WRITEFUNCTION => static function ($curl, string $chunk) use (&$buffer, &$done, $onEvent): int {
+                $buffer .= $chunk;
+                $frames = explode("\n\n", $buffer);
+                $buffer = array_pop($frames);
+                foreach ($frames as $frame) {
+                    $dataLines = [];
+                    foreach (explode("\n", $frame) as $line) {
+                        if (str_starts_with($line, 'data:')) {
+                            $dataLines[] = trim(substr($line, 5));
+                        }
+                    }
+                    $payload = implode("\n", $dataLines);
+                    if ($payload === '' || !str_starts_with($payload, '{')) {
+                        continue;
+                    }
+                    $decoded = json_decode($payload, true);
+                    if (is_array($decoded)) {
+                        $onEvent($decoded);
+                        if (!empty($decoded['terminal'])) {
+                            $done = true;
+
+                            return 0;
+                        }
+                    }
+                }
+
+                return strlen($chunk);
+            },
+        ]);
+        $ok = curl_exec($ch);
+        $errno = curl_errno($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        curl_close($ch);
+        if (!$done && ($ok === false && $errno !== CURLE_WRITE_ERROR || $status >= 400)) {
+            throw new \RuntimeException('Filevora SSE HTTP ' . $status . ' /files/' . $fileId . '/progress');
+        }
+    }
+
+    /** @param array<string, mixed> $body @return array<string, mixed> */
     private function json(string $method, string $path, array $body): array
     {
         $raw = $this->request($method, $path, json_encode($body, JSON_UNESCAPED_SLASHES) ?: '{}', 'application/json');
@@ -63,7 +131,8 @@ final class UploadClient
         return is_array($decoded) ? $decoded : [];
     }
 
-    private function request(string $method, string $path, string $body, string $contentType): string
+    /** @param array<string, string> $extraHeaders */
+    private function request(string $method, string $path, string $body, string $contentType, array $extraHeaders = []): string
     {
         if (!function_exists('curl_init')) {
             throw new \RuntimeException('The upload client requires the curl extension.');
@@ -72,13 +141,19 @@ final class UploadClient
         foreach ($this->options['headers'] ?? [] as $name => $value) {
             $headers[] = $name . ': ' . $value;
         }
+        foreach ($extraHeaders as $name => $value) {
+            $headers[] = $name . ': ' . $value;
+        }
         $ch = curl_init(rtrim($this->options['endpoint'], '/') . $path);
-        curl_setopt_array($ch, [
+        $opts = [
             CURLOPT_CUSTOMREQUEST => $method,
-            CURLOPT_POSTFIELDS => $body,
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_RETURNTRANSFER => true,
-        ]);
+        ];
+        if ($method !== 'GET' && $method !== 'HEAD') {
+            $opts[CURLOPT_POSTFIELDS] = $body;
+        }
+        curl_setopt_array($ch, $opts);
         $raw = curl_exec($ch);
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         curl_close($ch);

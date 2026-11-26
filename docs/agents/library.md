@@ -1,6 +1,8 @@
 # Library methods
 
-`createFiles(array $options = [], ?array $env = null): FileService`
+`createFiles(array $options = [], ?array $env = null, ?LoggerInterface $logger = null, ?ClientInterface $http = null): FileService`
+
+`$logger` is any PSR-3 logger (default `NullLogger`). `$http` is any PSR-18 client, used for Gemini, webhooks, and remote import (default: cURL). See [install.md](install.md).
 
 The last argument of almost every method is `$ctx`:
 
@@ -21,12 +23,12 @@ Catch `Filevora\Errors\FileSdkError`. Use `Filevora\isFileSdkError($error)`.
 | `createUploadSession($input, $ctx)` | Session. `id`, `assetId`, `partSize`, `partCount`, `transport` (`chunked-http` or `s3-multipart`) |
 | `getUploadSession($sessionId, $ctx)` | Same shape, including `receivedParts` |
 | `partUploadUrls($sessionId, $ctx)` | Map of part number to presigned URL. Empty unless transport is `s3-multipart` |
-| `writePart($sessionId, $partNumber, $body, $ctx)` | `{partNumber, etag, bytes}`. Body length must equal the expected part size |
+| `writePart($sessionId, $partNumber, $body, $ctx)` | `{partNumber, etag, bytes}`. `$body` is a string or a PSR-7 `StreamInterface`. Stream bodies are copied to storage without being held in memory. Body length must equal the expected part size (`UPLOAD_SIZE_MISMATCH`) |
 | `completeUpload($sessionId, $input, $ctx)` | File record. Sniffs bytes, checks checksum, deletes parts, then runs the preset when the family matches |
 | `abortUpload($sessionId, $ctx)` | `void` |
 | `createDirectUpload($input, $ctx)` | S3 single or multipart grant |
 | `completeDirectUpload($sessionId, $input, $ctx)` | File record |
-| `createFromUrl($input, $ctx)` | File record. See [gaps.md](gaps.md) for the returned snapshot |
+| `createFromUrl($input, $ctx)` | File record. Sync mode: the record after the download. Worker mode: the queued snapshot, with the download as an `import` job. See [gaps.md](gaps.md) |
 
 `createUploadSession` input: `filename`, `mimeType`, `bytes` required. Optional: `checksum` (64 hex chars or `CHECKSUM_MISMATCH`), `idempotencyKey`, `preset`, `metadata`, `webhook` (`url` and `secret`), `visibility`, `describe`.
 
@@ -55,7 +57,7 @@ A file record includes `id`, `tenantId`, `ownerId`, `originalName`, `declaredMim
 | --- | --- |
 | `getDeliveryUrls($fileId, $options, $ctx)` | Needs `uploadState === verified`. `options['baseUrl']`, `options['expiresInSeconds']` (30–86400, default 900) |
 | `signUrl($assetId, $options, $ctx)` | `{url, expiresAt}`. `version` defaults to `_original`. Optional `download`, `ip`, `expiresIn`, `baseUrl` |
-| `openOriginal($token, $range = null, $ip = null)` | Unauthenticated. Range is `{start, end?}` |
+| `openOriginal($token, $range = null, $ip = null)` | Unauthenticated. Range is `{start, end?}`. `body` is a PSR-7 `StreamInterface`; a range opens an exact-length stream with `openRange` |
 | `openPublic($assetId, $version, $range = null)` | `DELIVERY_PRIVATE` unless visibility is `public` |
 | `setVisibility($assetId, $visibility, $ctx)` | `public` or `private`. Public requires `defaults.allowPublicFiles` |
 | `revokeUrls($assetId, $ctx)` | Rotates `url_salt`. Old tokens throw `DELIVERY_REVOKED` |
@@ -71,9 +73,9 @@ A file record includes `id`, `tenantId`, `ownerId`, `originalName`, `declaredMim
 | `describeAsset($fileId, $ctx)` | 202 |
 | `process($fileId, $input, $ctx)` | Queues a preset or recipe |
 | `getJob($jobId, $ctx)` | Job row |
-| `cancelJob($jobId, $ctx)` | |
-| `processingSnapshot($fileId, $ctx, $options = [])` | One JSON snapshot. Upload percentage is null |
-| `watchProgress($fileId, $ctx, $intervalMs = 100)` | Generator |
+| `cancelJob($jobId, $ctx)` | Marks job `cancelled`, clears live progress, and sends `SIGTERM` to any recorded FFmpeg runner PID |
+| `processingSnapshot($fileId, $ctx, $options = [])` | Single progress snapshot (`phase`, `percentage`, `etaMs`, `quiet`, `uploadPercentage`, `processingState`, `variants`, `error`) |
+| `watchProgress($fileId, $ctx, $options = [])` | Generator yielding deduplicated snapshots until `completed` or `failed`. Backing source for `GET /files/:fileId/progress` SSE (`SseStream`) |
 | `listPresets()` | Name, families, delivery |
 
 `transform` with a versions preset (`pdf-text`, `poster`, …) queues a preset job and returns `replace: false`. A transform-delivery preset (`thumbnail`, `avatar`, …) or raw `operations` replaces the original unless `replace` is `false`, which creates a new asset id.
@@ -84,4 +86,15 @@ Sync mode (`env: test`) runs the job before `transform` returns. The return valu
 
 `retentionSweep(['dryRun' => bool], $ctx)`, `touch($fileId, $ctx)`, `doctor()`, `migrate()`, `close()`, `ensureWorker()`.
 
+`ensureWorker()` spawns a detached background `bin/filevora worker` process (writing `{storageRoot}/.filevora/worker-config.json` and checking `{storageRoot}/.filevora/worker-lease.json`) when `processing.mode === 'worker'`, `processing.spawn` is `auto` or `on-demand`, and storage is `filesystem`.
+
 `doctor()` and `migrate()` do not take `$ctx`.
+
+## PHP HTTP client (`Filevora\Client\UploadClient`)
+
+`Filevora\Client\createUploadClient(['endpoint' => 'https://app.example/api/files', 'headers' => [...]])` returns `UploadClient`:
+
+- `upload($filename, $mimeType, $bytes, $extra = [], $onProgress = null)` — resumable session creation, part uploads, and completion.
+- `get($fileId)`, `delete($fileId)` — read or delete a file record over HTTP.
+- `progress($fileId)` — single JSON snapshot (`Accept: application/json`).
+- `watchProgress($fileId, $onEvent)` — consumes the `text/event-stream` SSE feed and invokes `$onEvent(array $snapshot)` as frames arrive.

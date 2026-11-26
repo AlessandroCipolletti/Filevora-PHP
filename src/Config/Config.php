@@ -6,7 +6,6 @@ namespace Filevora\Config;
 
 use Filevora\Mime;
 use Filevora\Presets\Presets;
-use Filevora\Support;
 
 /** Resolve options and FILES_* / FILEVORA_* variables into one config array. */
 final class Config

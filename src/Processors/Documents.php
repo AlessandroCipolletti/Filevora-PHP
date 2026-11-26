@@ -35,7 +35,7 @@ final class Documents
         }
         if (trim($all) === '') {
             $all = self::literalText($bytes);
-            if ($pages === [] || ($pages[0]['text'] ?? '') === '') {
+            if ($pages[0]['text'] === '') {
                 $pages = [['page' => 1, 'text' => trim($all), 'width' => 0, 'height' => 0]];
             }
         }

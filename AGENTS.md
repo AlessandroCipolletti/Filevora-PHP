@@ -6,16 +6,20 @@ There is no Filevora account, API key, billing, dashboard, or hosted control pla
 
 ## Read order
 
-1. [docs/agents/capabilities.json](docs/agents/capabilities.json) before you tell a user a feature works. `tested` means `php tests/run.php` asserts it. `implemented` means the code path exists and is not in that suite. `partial` means the code is incomplete. `unsupported` means do not offer it.
+1. [docs/agents/capabilities.json](docs/agents/capabilities.json) before you tell a user a feature works. `tested` means a PHPUnit test with `#[Group('cap:<name>')]` asserts it. `implemented` means the code path exists and no test asserts it. `partial` means the code is incomplete. `unsupported` means do not offer it.
 2. The task doc under `docs/agents/`. The index is [docs/agents/README.md](docs/agents/README.md).
 3. The PHP file named in that doc. The source wins over this prose when they disagree.
 
-## Commands
+## Requirements and commands
 
-From this directory. PHP 8.2 or newer. Composer is optional.
+PHP 8.2 or newer. Composer is required: the package depends on `guzzlehttp/psr7` and the PSR interfaces. Run these from the package root:
 
 ```bash
-php tests/run.php
+composer install
+composer test                 # PHPUnit: tests/Unit and tests/Feature
+composer stan                 # PHPStan level 5 over src/
+composer cs                   # php-cs-fixer dry run (@PSR12 and project rules)
+composer check                # cs + stan + test. Run this before you say a change works
 php bin/filevora --help
 php bin/filevora --version
 php bin/filevora doctor --json
@@ -23,9 +27,9 @@ php bin/filevora config validate --json
 php bin/filevora capabilities --json
 ```
 
-`php tests/run.php` does not need Redis, S3, Postgres, MySQL, ffmpeg, or a network. It uses a temporary directory, lite metadata, and `processing.mode = sync`.
+`composer test` does not need Redis, S3, Postgres, MySQL, or a network. Tests use a temporary directory, lite metadata, and `processing.mode = sync` (plus separate-process worker tests for async queue and SSE). SQLite stored mode uses `pdo_sqlite` in a temporary file. Media encoding tests cover both a portable `proc_open` stub and real `ffmpeg`/`ffprobe` presets when installed on `PATH`.
 
-Do not start `php bin/filevora worker` unless the user asked for a long-running worker. It loops until the process is killed.
+Do not start `php bin/filevora worker` unless the user asked for a long-running worker. It loops until the process is killed. `php bin/filevora worker --once` drains the queue and exits (`--max-jobs=N` and `--max-idle-ms=M` also bound execution).
 
 `php bin/filevora init` writes files into the working directory. Do not run it unless the user asked for those files.
 
@@ -43,37 +47,51 @@ $files = createFiles([
 $ctx = ['principal' => ['id' => 'user-1', 'tenantId' => 'acme']];
 ```
 
+`createFiles($options, $env, $logger, $http)` validates immediately and does not open storage until the first file operation. Pass `$env` as an array in tests so the developer's process environment is ignored. `null` uses `getenv` / `$_ENV` / `$_SERVER`. This package does not read `.env` files. `$logger` is any PSR-3 logger (default `NullLogger`). `$http` is any PSR-18 client, used for Gemini, webhooks, and remote import (default: a cURL client).
+
+The HTTP adapter is PSR-15. `createFilesHandler([...])->handle(ServerRequestInterface): ResponseInterface`. Plain PHP can call `$handler->serveGlobals()`. Bodies are PSR-7 streams. Uploaded parts are streamed, not held in memory.
+
 Every read and write takes `$ctx`. The host authenticates. Filevora does not. `ownerId` and `tenantId` in an HTTP body are ignored. Take the tenant from `authenticate`, never from the JSON body.
 
-Failures throw `Filevora\Errors\FileSdkError`. Read `$error->code`. Stable codes and HTTP statuses are in [src/Errors/Catalog.php](src/Errors/Catalog.php) and [docs/agents/errors.md](docs/agents/errors.md). Do not invent a code. `$error->jsonSerialize()` is the HTTP body. It has no stack trace.
+Failures throw `Filevora\Errors\FileSdkError`. Read `$error->code`. Stable codes and HTTP statuses are in [src/Errors/Catalog.php](src/Errors/Catalog.php) and [docs/agents/errors.md](docs/agents/errors.md). Do not invent a code. `$error->jsonSerialize()` is the HTTP body (flat: `code`, `message`, `category`, `retryable`, `requestId`). It has no stack trace.
 
-`createFiles($options, $env)` validates immediately and does not open storage until the first file operation. Pass `$env` as an array in tests so the developer's process environment is ignored. `null` uses `getenv` / `$_ENV` / `$_SERVER`. This package does not read `.env` files.
+Storage methods that return bytes return PSR-7 streams: `openRead($key)` and `openRange($key, $start, $length)` (an exact-length stream). `getObject()` and `getObjectRange()` return strings. Do not use them for large files.
 
 ## Layout
 
 | Path | What an agent edits or reads |
 | --- | --- |
-| [src/functions.php](src/functions.php) | `createFiles`, `fail`, `isFileSdkError`, `redactConfig`, `createFilesHandler`, `createUploadClient` |
+| [src/functions.php](src/functions.php) | `createFiles`, `fail`, `isFileSdkError`, `redactConfig`, `Http\createFilesHandler`, `Client\createUploadClient` |
 | [src/Server/FileService.php](src/Server/FileService.php) | Public library methods |
-| [src/Http/Handler.php](src/Http/Handler.php) | Routes, status codes, auth order |
+| [src/Http/Handler.php](src/Http/Handler.php) | PSR-15 routes, status codes, auth order, SSE / JSON progress negotiation |
+| [src/Http/SseStream.php](src/Http/SseStream.php) | Unbuffered PSR-7 `text/event-stream` stream over `watchProgress` |
+| [src/Http/CurlClient.php](src/Http/CurlClient.php) | Default PSR-18 client (cURL) |
+| [src/Http/Emitter.php](src/Http/Emitter.php) | Writes a PSR-7 response to PHP's output (flushes SSE frames immediately) |
+| [src/Progress/Estimate.php](src/Progress/Estimate.php) | Live ETA calculation (`remainingMs`) and detailed progress rules |
+| [src/Storage/](src/Storage) | `Storage` interface, filesystem and S3 backends, `Streams::copy` |
 | [src/Config/Config.php](src/Config/Config.php) | Option and environment resolution |
 | [src/Errors/Catalog.php](src/Errors/Catalog.php) | Error catalog |
 | [src/Presets/Presets.php](src/Presets/Presets.php) | Built-in preset names and operations |
 | [src/Worker/Pipeline.php](src/Worker/Pipeline.php) | What a job actually does |
-| [src/Worker/Queue.php](src/Worker/Queue.php) | Redis list or filesystem queue |
+| [src/Worker/Queue.php](src/Worker/Queue.php) | Redis list (RESP over a socket, AUTH and SELECT) or filesystem queue |
+| [src/Worker/Worker.php](src/Worker/Worker.php) | Worker loop: `run(maxJobs, once, idleMs)` |
+| [src/Model/](src/Model) | Typed value objects and enums: `Principal`, `Job`, `Visibility`, `UploadState`, `ProcessingState`, `JobState` |
 | [src/Cli/Application.php](src/Cli/Application.php) | `bin/filevora` commands |
-| [tests/run.php](tests/run.php) | The assertions you may call `tested` |
+| [tests/](tests) | PHPUnit suites (`tests/Unit`, `tests/Feature`) and `TestCase` |
+| [phpunit.xml.dist](phpunit.xml.dist) | PHPUnit configuration |
+| [.php-cs-fixer.dist.php](.php-cs-fixer.dist.php) | Code style rules |
+| [.github/workflows/ci.yml](.github/workflows/ci.yml) | CI matrix PHP 8.2 to 8.5: cs, stan, test |
 | [docs/agents/](docs/agents/README.md) | Task docs |
 
-Composer autoload is PSR-4 `Filevora\` → `src/` plus the file [src/functions.php](src/functions.php). Classes load themselves. Test helpers in [src/Testing/TestFiles.php](src/Testing/TestFiles.php) are functions, so a test must `require` that file. `use function` does not load it.
+Composer autoload is PSR-4 `Filevora\` → `src/` plus the file [src/functions.php](src/functions.php). Dev autoload maps `Filevora\Tests\` → `tests/` and loads [src/Testing/TestFiles.php](src/Testing/TestFiles.php), so tests can call `createTestFiles()`, `samplePng()`, `samplePdf()`, and `uploadBytes()`. Production code does not load those helpers.
 
 ## Rules that keep the SDK safe
 
 - Do not trust `ownerId` or `tenantId` from a request body.
-- Do not log signing secrets, S3 keys, database URLs, or webhook secrets. Use `redactConfig()`.
+- Do not log signing secrets, S3 keys, database URLs, or webhook secrets. Use `redactConfig()` or `Support::redactValue()`.
 - Do not pass user strings to a shell. Processors use `proc_open` argument arrays.
 - Do not download ffmpeg, poppler, LibreOffice, or qpdf from this package.
-- Do not mark a capability `tested` in [docs/agents/capabilities.json](docs/agents/capabilities.json) unless [tests/run.php](tests/run.php) asserts it.
+- Do not mark a capability `tested` in [docs/agents/capabilities.json](docs/agents/capabilities.json) unless a test with the matching `#[Group('cap:<name>')]` asserts it. `CapabilityManifestTest` enforces the link in both directions.
 - Do not describe a `partial` or `unsupported` capability as done. Say what the code does today and name the file.
 - Preset and transform operations come from the preset catalog or a fixed `op` string. Do not accept a raw ffmpeg argument string.
 - `processing.mode = sync` is rejected unless `env` is `test`. Production uploads need `php bin/filevora worker`.
@@ -81,6 +99,8 @@ Composer autoload is PSR-4 `Filevora\` → `src/` plus the file [src/functions.p
 
 ## Changing this repository
 
-Match the existing method names, error codes, object-key shape, HMAC token shape, and HTTP paths. A behavior change needs a test in [tests/run.php](tests/run.php) and an update to the agent doc and `capabilities.json` status.
+Match the existing method names, error codes, object-key shape, HMAC token shape, and HTTP paths. A behavior change needs a test in `tests/Unit` or `tests/Feature` and an update to the agent doc and `capabilities.json` status.
 
-Run `php tests/run.php` before you say the change works. Do not commit unless the user asks.
+Run `composer check` before you say the change works. Do not commit unless the user asks.
+
+Known static-analysis debt: PHPStan runs at level 5 with no baseline. Level 6 reports `missingType.iterableValue` on array docblocks, and `FileSdkError::$code` must stay untyped because PHP 8.5 forbids a typed redeclaration of `Exception::$code`. Do not add blanket ignores to hide these.

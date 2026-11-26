@@ -2,16 +2,11 @@
 
 declare(strict_types=1);
 
-spl_autoload_register(static function (string $class): void {
-    $prefix = 'Filevora\\';
-    if (!str_starts_with($class, $prefix)) {
-        return;
-    }
-    $relative = str_replace('\\', '/', substr($class, strlen($prefix))) . '.php';
-    $file = __DIR__ . '/' . $relative;
-    if (is_file($file)) {
-        require $file;
-    }
-});
+// Loads the Composer autoloader. Filevora needs Composer because it depends on
+// guzzlehttp/psr7 and the PSR interfaces. Run `composer install` first.
+$autoload = dirname(__DIR__) . '/vendor/autoload.php';
+if (!is_file($autoload)) {
+    throw new RuntimeException('Filevora dependencies are missing. Run `composer install` in the package root.');
+}
 
-require __DIR__ . '/functions.php';
+require $autoload;

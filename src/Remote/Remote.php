@@ -49,10 +49,14 @@ final class Remote
     }
 
     /**
+     * Streams the response body into $dest. The byte cap is enforced while the
+     * transfer runs, so an oversized response is aborted instead of stored.
+     *
      * @param array<string, mixed> $remote
-     * @return array{bytes:string,mime:?string,filename:string}
+     * @param ?callable(int, ?int): void $onProgress
+     * @return array{bytes:int,sha256:string,mime:?string,filename:string}
      */
-    public static function download(string $url, array $remote): array
+    public static function download(string $url, array $remote, string $dest, ?callable $onProgress = null): array
     {
         if (!function_exists('curl_init')) {
             throw \Filevora\fail('REMOTE_URL_BLOCKED', ['message' => 'Remote import requires the curl extension.']);
@@ -66,36 +70,73 @@ final class Remote
         for ($hop = 0; $hop <= $redirects; $hop++) {
             $checked = self::assertUrl($current, $remote, $first);
             $first = false;
+            $fh = @fopen($dest, 'wb');
+            if ($fh === false) {
+                throw \Filevora\fail('STORAGE_UNAVAILABLE');
+            }
+            $headerText = '';
+            $contentLength = null;
+            $written = 0;
+            $lastReported = 0;
+            $tooLarge = false;
+            $ctx = hash_init('sha256');
             $ch = curl_init($current);
             curl_setopt_array($ch, [
-                CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_HEADER => true,
                 CURLOPT_FOLLOWLOCATION => false,
                 CURLOPT_CONNECTTIMEOUT => $connect,
                 CURLOPT_TIMEOUT => $timeout,
                 CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
                 CURLOPT_USERAGENT => 'Filevora',
+                CURLOPT_HEADERFUNCTION => static function ($curl, string $line) use (&$headerText, &$contentLength): int {
+                    $headerText .= $line;
+                    if (preg_match('/^content-length:\s*(\d+)/i', $line, $lenMatch)) {
+                        $len = (int) $lenMatch[1];
+                        $contentLength = $len > 0 ? $len : null;
+                    }
+
+                    return strlen($line);
+                },
+                CURLOPT_WRITEFUNCTION => static function ($curl, string $chunk) use ($fh, $max, &$written, &$lastReported, &$contentLength, &$tooLarge, $ctx, $onProgress): int {
+                    $written += strlen($chunk);
+                    if ($written > $max) {
+                        $tooLarge = true;
+
+                        return 0;
+                    }
+                    hash_update($ctx, $chunk);
+                    fwrite($fh, $chunk);
+                    if ($onProgress !== null && ($written - $lastReported >= 65536 || ($contentLength !== null && $written >= $contentLength))) {
+                        $lastReported = $written;
+                        $onProgress($written, $contentLength);
+                    }
+
+                    return strlen($chunk);
+                },
             ]);
             if (isset($checked['ips'][0])) {
-                $resolve = $checked['host'] . ':' . $checked['port'] . ':' . $checked['ips'][0];
-                curl_setopt($ch, CURLOPT_RESOLVE, [$resolve]);
+                curl_setopt($ch, CURLOPT_RESOLVE, [$checked['host'] . ':' . $checked['port'] . ':' . $checked['ips'][0]]);
             }
-            $raw = curl_exec($ch);
-            if ($raw === false) {
-                $errno = curl_errno($ch);
-                curl_close($ch);
+            $ok = curl_exec($ch);
+            $errno = curl_errno($ch);
+            $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+            curl_close($ch);
+            fclose($fh);
+            if ($tooLarge) {
+                @unlink($dest);
+                throw \Filevora\fail('FILE_TOO_LARGE');
+            }
+            if ($ok === false) {
+                @unlink($dest);
                 if ($errno === CURLE_OPERATION_TIMEDOUT) {
                     throw \Filevora\fail('REMOTE_URL_TIMEOUT');
                 }
+
                 throw \Filevora\fail('REMOTE_URL_BLOCKED');
             }
-            $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-            $headerSize = (int) curl_getinfo($ch, CURLINFO_HEADER_SIZE);
-            curl_close($ch);
-            $headerText = substr((string) $raw, 0, $headerSize);
-            $body = substr((string) $raw, $headerSize);
             if ($status >= 300 && $status < 400) {
                 if ($hop === $redirects || !preg_match('/^location:\s*(\S+)/im', $headerText, $match)) {
+                    @unlink($dest);
+
                     throw \Filevora\fail('REMOTE_URL_REDIRECT');
                 }
                 $next = trim($match[1]);
@@ -107,19 +148,25 @@ final class Remote
                 continue;
             }
             if ($status !== 200) {
+                @unlink($dest);
+
                 throw \Filevora\fail('REMOTE_URL_BLOCKED');
             }
-            if (strlen($body) > $max) {
-                throw \Filevora\fail('FILE_TOO_LARGE');
-            }
-            $path = (string) (parse_url($url, PHP_URL_PATH) ?? '');
-            $name = basename($path);
+            $name = basename((string) (parse_url($url, PHP_URL_PATH) ?? ''));
             if ($name === '' || $name === '/' || $name === '.') {
                 $name = 'remote';
             }
+            $head = (string) file_get_contents($dest, false, null, 0, 64);
 
-            return ['bytes' => $body, 'mime' => \Filevora\Mime::sniff(substr($body, 0, 64)), 'filename' => $name];
+            return [
+                'bytes' => $written,
+                'sha256' => hash_final($ctx),
+                'mime' => \Filevora\Mime::sniff($head),
+                'filename' => $name,
+            ];
         }
+        @unlink($dest);
+
         throw \Filevora\fail('REMOTE_URL_REDIRECT');
     }
 
@@ -165,25 +212,16 @@ final class Remote
             if ($long === false) {
                 return true;
             }
-            $u = sprintf('%u', $long);
-            $in = static function (string $cidr) use ($u): bool {
-                [$net, $bits] = explode('/', $cidr);
-                $mask = $bits === '0' ? 0 : (~0 << (32 - (int) $bits)) & 0xFFFFFFFF;
-                $netLong = sprintf('%u', ip2long($net));
-
-                return (int) $u >> 0 === ((int) $netLong & $mask) >> 0 && (((int) $u & $mask) === ((int) $netLong & $mask));
-            };
-            // Compare with binary mask properly.
             $match = static function (string $cidr) use ($long): bool {
                 [$net, $bits] = explode('/', $cidr);
                 $bits = (int) $bits;
-                $ip = ip2long($net);
-                if ($ip === false) {
+                $network = ip2long($net);
+                if ($network === false) {
                     return false;
                 }
                 $mask = $bits === 0 ? 0 : (-1 << (32 - $bits));
 
-                return ($long & $mask) === ($ip & $mask);
+                return ($long & $mask) === ($network & $mask);
             };
             $hard = ['169.254.169.254/32', '169.254.170.2/32', '100.100.100.200/32', '224.0.0.0/4', '240.0.0.0/4'];
             foreach ($hard as $cidr) {

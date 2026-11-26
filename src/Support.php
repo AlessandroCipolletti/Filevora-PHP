@@ -155,7 +155,7 @@ final class Support
         return $clean === '' ? 'download' : $clean;
     }
 
-    /** @param array<string, mixed> $input */
+    /** @param mixed $input Null, or a flat object of at most 32 string values. */
     public static function metadataObject(mixed $input): string
     {
         if ($input === null) {

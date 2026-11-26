@@ -14,67 +14,86 @@ use Filevora\Storage\Keys;
 use Filevora\Support;
 use Filevora\Webhooks\Webhook;
 
-/** Executes one processing job. Called inline in test sync mode and by the worker. */
+/**
+ * Executes one processing job. Called inline in test sync mode and by the worker.
+ *
+ * Sources and outputs of audio, video, PDF, and Office work are files on disk, so
+ * large media never has to fit in memory. While FFmpeg encodes video or audio,
+ * `-progress pipe:1` emits timestamps that are persisted to the queue's progress
+ * store so HTTP clients receive live percentage and ETA updates.
+ */
 final class Pipeline
 {
+    /** Job types that ignore the schema version check. */
+    private const UNVERSIONED = ['describe', 'retention', 'webhook', 'test.hold'];
+
+    /** @var list<string> Scratch files and directories removed after each job. */
+    private array $scratch = [];
+
+    /** @var array<string, string> Source object key to local copy, reused within one job. */
+    private array $sources = [];
+
+    private ?Job $currentJob = null;
+
     public function __construct(private FileService $files)
     {
     }
 
-    /** @param array<string, mixed> $job */
-    public function run(array $job): array
+    public function run(Job $job): array
     {
-        $data = $job['data'] ?? $job;
-        $type = (string) ($data['type'] ?? $job['type'] ?? '');
-        $schema = (int) ($data['schemaVersion'] ?? 1);
-        if (!in_array($type, ['describe', 'retention', 'webhook', 'test.hold'], true) && $schema > Support::JOB_SCHEMA_VERSION) {
+        if (!in_array($job->type, self::UNVERSIONED, true) && $job->schemaVersion > Support::JOB_SCHEMA_VERSION) {
             throw \Filevora\fail('JOB_VERSION_UNSUPPORTED');
         }
+        $this->currentJob = $job;
         try {
-            return match ($type) {
-                'preset' => $this->preset($data),
-                'transform' => $this->transform($data),
-                'webhook' => $this->webhook($data),
-                'describe' => $this->describe($data),
-                'import' => $this->files->finishImport((string) $data['fileId']),
-                'pdf.merge' => $this->merge($data),
-                'pdf.split' => $this->split($data),
-                'retention' => $this->files->retentionSweep(['dryRun' => (bool) ($data['payload']['dryRun'] ?? false)], [
-                    'principal' => ['id' => 'system', 'tenantId' => (string) ($data['tenantId'] ?? 'system')],
+            return match ($job->type) {
+                'preset' => $this->preset($job),
+                'transform', 'recipe' => $this->transform($job),
+                'webhook' => $this->webhook($job),
+                'describe' => $this->describe($job),
+                'import' => $this->files->finishImport($job->fileId),
+                'pdf.merge' => $this->merge($job),
+                'pdf.split' => $this->split($job),
+                'retention' => $this->files->retentionSweep(['dryRun' => (bool) ($job->payload['dryRun'] ?? false)], [
+                    'principal' => ['id' => 'system', 'tenantId' => $job->tenantId !== '' ? $job->tenantId : 'system'],
                 ]),
-                'test.hold' => $this->hold($data),
-                'recipe' => $this->transform($data),
-                default => throw \Filevora\fail('INVALID_RECIPE', ['message' => 'Unknown job type ' . $type . '.']),
+                'test.hold' => $this->hold($job),
+                default => throw \Filevora\fail('INVALID_RECIPE', ['message' => 'Unknown job type ' . $job->type . '.']),
             };
         } catch (\Throwable $error) {
-            if (!in_array($type, ['webhook', 'retention', 'describe'], true)) {
-                $this->files->markFailed((string) ($data['fileId'] ?? ''), $error);
+            if (!in_array($job->type, ['webhook', 'retention', 'describe'], true)) {
+                $this->files->markFailed($job->fileId, $error);
             }
-            if ($type === 'describe') {
-                $this->files->markDescriptionFailed((string) ($data['fileId'] ?? ''), $error);
+            if ($job->type === 'describe') {
+                $this->files->markDescriptionFailed($job->fileId, $error);
             }
+
             throw $error;
+        } finally {
+            $this->files->queue()->recordRunnerPid($job->id, null);
+            if (!in_array($job->type, ['webhook', 'retention', 'describe'], true)) {
+                $this->files->queue()->clearProgress($job->fileId);
+            }
+            $this->currentJob = null;
+            $this->cleanup();
         }
     }
 
-    /** @param array<string, mixed> $data */
-    private function preset(array $data): array
+    private function preset(Job $job): array
     {
-        $fileId = (string) $data['fileId'];
+        $fileId = $job->fileId;
         $row = $this->files->store()->getAsset($fileId);
         if ($row === null) {
             throw \Filevora\fail('ASSET_NOT_FOUND');
         }
-        $preset = (string) ($data['payload']['preset'] ?? $row['preset'] ?? 'web-optimized');
+        $preset = (string) ($job->payload['preset'] ?? $row['preset'] ?? 'web-optimized');
         $mime = (string) ($row['detected_mime'] ?: $row['declared_mime']);
+        $tenant = (string) $row['tenant_id'];
+        $key = (string) $row['original_object_key'];
         $this->files->store()->updateAsset($fileId, ['processing_state' => 'processing', 'updated_at' => Support::nowIso()]);
-        $bytes = $this->files->storage()->getObject((string) $row['original_object_key']);
-        $names = [];
-        if ($preset === 'web-optimized') {
-            $names = $this->legacy($fileId, (string) $row['tenant_id'], $mime, $bytes);
-        } else {
-            $names = $this->named($fileId, (string) $row['tenant_id'], $preset, $mime, $bytes);
-        }
+        $names = $preset === 'web-optimized'
+            ? $this->legacy($fileId, $tenant, $mime, $key)
+            : $this->named($fileId, $tenant, $preset, $mime, $key);
         $this->files->store()->updateAsset($fileId, ['processing_state' => 'ready', 'updated_at' => Support::nowIso()]);
         $this->files->emitWebhook($fileId, 'processing.completed');
         if (!in_array('optimized', $names, true)) {
@@ -85,12 +104,13 @@ final class Pipeline
     }
 
     /** @return list<string> */
-    private function legacy(string $fileId, string $tenantId, string $mime, string $bytes): array
+    private function legacy(string $fileId, string $tenantId, string $mime, string $key): array
     {
         $config = $this->files->config;
         $thumb = (int) $config['defaults']['thumbnailWidth'];
         $max = (int) $config['processing']['imageMaxPixels'];
         if (str_starts_with($mime, 'image/')) {
+            $bytes = $this->bytes($key);
             $names = [];
             foreach (['thumbnail' => $thumb, 'optimized' => 1280, 'hd' => 1920] as $name => $width) {
                 $rendered = Images::render($bytes, [['op' => 'image.resize', 'width' => $width, 'fit' => 'contain']], $thumb, $max, 'webp', 80, true);
@@ -101,10 +121,10 @@ final class Pipeline
             return $names;
         }
         if (str_starts_with($mime, 'video/')) {
-            return $this->legacyVideo($fileId, $tenantId, $bytes);
+            return $this->legacyVideo($fileId, $tenantId, $key);
         }
         if (str_starts_with($mime, 'audio/')) {
-            $this->audioFile($fileId, $tenantId, $bytes, 'optimized', 'aac', 128, false);
+            $this->audioFile($fileId, $tenantId, $key, 'optimized', 'aac', 128, false, 'web-optimized');
 
             return ['optimized'];
         }
@@ -113,113 +133,130 @@ final class Pipeline
     }
 
     /** @return list<string> */
-    private function legacyVideo(string $fileId, string $tenantId, string $bytes): array
+    private function legacyVideo(string $fileId, string $tenantId, string $key): array
     {
         $ffmpeg = (string) $this->files->config['processing']['ffmpegPath'];
         $ffprobe = (string) $this->files->config['processing']['ffprobePath'];
         if (!Media::available($ffmpeg) || !Media::available($ffprobe)) {
             throw \Filevora\fail('FFMPEG_NOT_FOUND');
         }
-        $source = $this->temp('src', $bytes, 'bin');
+        $source = $this->source($key, 'src', 'bin');
         $probe = Media::probe($ffprobe, $source);
         $duration = Media::durationMs($probe);
         $maxDuration = (int) $this->files->config['processing']['videoMaxDurationSeconds'];
         if ($duration > $maxDuration * 1000) {
-            @unlink($source);
             throw \Filevora\fail('INVALID_RECIPE', ['message' => 'The video is longer than videoMaxDurationSeconds.']);
         }
         $size = Media::videoSize($probe);
-        $thumb = (int) $this->files->config['defaults']['thumbnailWidth'];
-        $frame = $this->tempPath('frame.png');
-        $encoder = Media::hasWebpEncoder($ffmpeg);
-        if ($encoder) {
-            Media::run($ffmpeg, ['-y', '-ss', '0', '-i', $source, '-frames:v', '1', '-c:v', 'libwebp', $frame], 60);
-            $still = (string) file_get_contents($frame);
-        } else {
-            $png = $this->tempPath('frame-src.png');
-            Media::run($ffmpeg, ['-y', '-ss', '0', '-i', $source, '-frames:v', '1', $png], 60);
-            $still = (string) file_get_contents($png);
-            @unlink($png);
-        }
-        $rendered = Images::render($still, [['op' => 'image.resize', 'width' => $thumb, 'fit' => 'contain']], $thumb, (int) $this->files->config['processing']['imageMaxPixels']);
-        $this->putVariant($fileId, $tenantId, 'thumbnail', $rendered, 'web-optimized');
-        $optimized = $this->tempPath('opt.mp4');
-        Media::run($ffmpeg, ['-y', '-i', $source, '-vf', "scale=-2:'min(720,ih)'", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-c:a', 'aac', '-movflags', '+faststart', $optimized], (int) $this->files->config['queue']['timeoutSeconds']);
-        $this->putFileVariant($fileId, $tenantId, 'optimized', (string) file_get_contents($optimized), 'video/mp4', 'web-optimized', null, null, $duration);
-        $names = ['thumbnail', 'optimized'];
         $maxHeight = (int) $this->files->config['processing']['videoMaxOutputHeight'];
-        if ($size['height'] > 720 && $maxHeight >= 1080) {
-            $hd = $this->tempPath('hd.mp4');
-            Media::run($ffmpeg, ['-y', '-i', $source, '-vf', "scale=-2:'min(1080,ih)'", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-c:a', 'aac', '-movflags', '+faststart', $hd], (int) $this->files->config['queue']['timeoutSeconds']);
-            $this->putFileVariant($fileId, $tenantId, 'hd', (string) file_get_contents($hd), 'video/mp4', 'web-optimized', null, null, $duration);
-            $names[] = 'hd';
-            @unlink($hd);
+        $needsHd = $size['height'] > 720 && $maxHeight >= 1080;
+        $thumb = (int) $this->files->config['defaults']['thumbnailWidth'];
+        $hasWebp = Media::hasWebpEncoder($ffmpeg);
+        $frame = $this->scratchPath('frame', $hasWebp ? 'webp' : 'png');
+        $frameArgs = ['-y', '-ss', '0', '-i', $source, '-frames:v', '1'];
+        if ($hasWebp) {
+            array_push($frameArgs, '-c:v', 'libwebp');
         }
-        @unlink($source);
-        @unlink($frame);
-        @unlink($optimized);
+        Media::run($ffmpeg, [...$frameArgs, $frame], 60, $this->mediaHooks($fileId, 0));
+        $rendered = Images::render((string) file_get_contents($frame), [['op' => 'image.resize', 'width' => $thumb, 'fit' => 'contain']], $thumb, (int) $this->files->config['processing']['imageMaxPixels']);
+        $this->putVariant($fileId, $tenantId, 'thumbnail', $rendered, 'web-optimized');
+
+        $timeout = (int) $this->files->config['queue']['timeoutSeconds'];
+        $optimized = $this->scratchPath('opt', 'mp4');
+        Media::run(
+            $ffmpeg,
+            ['-y', '-i', $source, '-vf', "scale=-2:'min(720,ih)'", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', $optimized],
+            $timeout,
+            $this->mediaHooks($fileId, $duration, 0.0, $needsHd ? 0.5 : 1.0),
+        );
+        $optProbe = Media::probe($ffprobe, $optimized);
+        $optSize = Media::videoSize($optProbe);
+        $this->publishFile($fileId, $tenantId, 'optimized', $optimized, 'video/mp4', 'web-optimized', $optSize['width'] ?: null, $optSize['height'] ?: null, Media::durationMs($optProbe) ?: $duration);
+        $names = ['thumbnail', 'optimized'];
+        if ($needsHd) {
+            $hd = $this->scratchPath('hd', 'mp4');
+            Media::run(
+                $ffmpeg,
+                ['-y', '-i', $source, '-vf', "scale=-2:'min(1080,ih)'", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', $hd],
+                $timeout,
+                $this->mediaHooks($fileId, $duration, 0.5, 0.5),
+            );
+            $hdProbe = Media::probe($ffprobe, $hd);
+            $hdSize = Media::videoSize($hdProbe);
+            $this->publishFile($fileId, $tenantId, 'hd', $hd, 'video/mp4', 'web-optimized', $hdSize['width'] ?: null, $hdSize['height'] ?: null, Media::durationMs($hdProbe) ?: $duration);
+            $names[] = 'hd';
+        }
 
         return $names;
     }
 
     /** @return list<string> */
-    private function named(string $fileId, string $tenantId, string $preset, string $mime, string $bytes): array
+    private function named(string $fileId, string $tenantId, string $preset, string $mime, string $key): array
     {
         $def = Presets::get($preset, $this->files->config['presets']);
         $names = [];
         foreach ($def['versions'] ?? [] as $version) {
             $ops = $version['ops'] ?? [];
             $base = (string) ($version['name'] ?? $preset);
-            $op = $ops[0]['op'] ?? '';
-            if (str_starts_with((string) $op, 'image.') || $this->onlyImage($ops)) {
-                $rendered = Images::render($bytes, $ops, (int) $this->files->config['defaults']['thumbnailWidth'], (int) $this->files->config['processing']['imageMaxPixels']);
+            $op = (string) ($ops[0]['op'] ?? '');
+            if (str_starts_with($op, 'image.') || $this->onlyImage($ops)) {
+                $rendered = Images::render($this->bytes($key), $ops, (int) $this->files->config['defaults']['thumbnailWidth'], (int) $this->files->config['processing']['imageMaxPixels']);
                 $this->putVariant($fileId, $tenantId, $base, $rendered, $preset);
                 $names[] = $base;
+
                 continue;
             }
-            if (str_starts_with((string) $op, 'video.resize') || $op === 'video.trim' || $this->has($ops, 'video.resize') || $this->has($ops, 'video.trim')) {
-                $names[] = $this->transcode($fileId, $tenantId, $base, $bytes, $ops, $preset);
+            if (str_starts_with($op, 'video.resize') || $op === 'video.trim' || $this->has($ops, 'video.resize') || $this->has($ops, 'video.trim')) {
+                $names[] = $this->transcode($fileId, $tenantId, $base, $key, $ops, $preset);
+
                 continue;
             }
             if ($op === 'video.poster' || $op === 'video.thumbnails') {
-                array_push($names, ...$this->stills($fileId, $tenantId, $bytes, $ops, $preset));
+                array_push($names, ...$this->stills($fileId, $tenantId, $key, $ops, $preset));
+
                 continue;
             }
             if ($op === 'video.sprite') {
-                array_push($names, ...$this->sprite($fileId, $tenantId, $bytes, $ops[0], $preset));
+                array_push($names, ...$this->sprite($fileId, $tenantId, $key, $ops[0], $preset));
+
                 continue;
             }
             if ($op === 'pdf.text') {
-                $parsed = Documents::pdfText($bytes);
+                $parsed = Documents::pdfText($this->bytes($key));
                 $json = Support::json(['metadata' => $parsed['metadata'], 'pages' => $parsed['pages']]);
                 $this->putFileVariant($fileId, $tenantId, 'text', $json, 'application/json', $preset, null, null, null);
                 $names[] = 'text';
+
                 continue;
             }
             if ($op === 'pdf.pages') {
-                array_push($names, ...$this->pdfPages($fileId, $tenantId, $bytes, $ops[0], $preset));
+                array_push($names, ...$this->pdfPages($fileId, $tenantId, $key, $ops[0], $preset));
+
                 continue;
             }
             if ($op === 'audio.transcode' || $op === 'audio.loudnorm') {
                 $format = (string) ($ops[0]['format'] ?? 'aac');
                 $name = $op === 'audio.loudnorm' ? 'normalized' : $format;
-                $this->audioFile($fileId, $tenantId, $bytes, $name, $format, (int) ($ops[0]['bitrateKbps'] ?? 128), $op === 'audio.loudnorm');
+                $this->audioFile($fileId, $tenantId, $key, $name, $format, (int) ($ops[0]['bitrateKbps'] ?? 128), $op === 'audio.loudnorm', $preset);
                 $names[] = $name;
+
                 continue;
             }
             if ($op === 'audio.waveform') {
-                array_push($names, ...$this->waveform($fileId, $tenantId, $bytes, $ops[0], $preset));
+                array_push($names, ...$this->waveform($fileId, $tenantId, $key, $ops[0], $preset));
+
                 continue;
             }
             if ($op === 'audio.describe') {
-                $json = $this->audioDescribe($bytes);
+                $json = $this->audioDescribe($key);
                 $this->putFileVariant($fileId, $tenantId, 'describe', $json, 'application/json', $preset, null, null, null);
                 $names[] = 'describe';
+
                 continue;
             }
             if ($op === 'office.toPdf') {
-                $pdf = $this->officePdf($bytes, $mime);
-                $this->putFileVariant($fileId, $tenantId, 'pdf', $pdf, 'application/pdf', $preset, null, null, null);
+                $pdf = $this->officePdf($key, $mime);
+                $this->publishFile($fileId, $tenantId, 'pdf', $pdf, 'application/pdf', $preset, null, null, null);
                 $names[] = 'pdf';
             }
         }
@@ -227,34 +264,25 @@ final class Pipeline
         return $names;
     }
 
-    /** @param array<string, mixed> $data */
-    private function transform(array $data): array
+    private function transform(Job $job): array
     {
-        $payload = $data['payload'] ?? [];
-        $fileId = (string) ($payload['targetFileId'] ?? $data['fileId']);
+        $payload = $job->payload;
+        $fileId = (string) ($payload['targetFileId'] ?? $job->fileId);
         $sourceKey = (string) ($payload['sourceKey'] ?? '');
-        $ops = $payload['operations'] ?? [];
+        $ops = is_array($payload['operations'] ?? null) ? $payload['operations'] : [];
         $mime = (string) ($payload['mime'] ?? 'application/octet-stream');
-        $bytes = $this->files->storage()->getObject($sourceKey);
         $row = $this->files->store()->getAsset($fileId);
-        $tenant = (string) ($row['tenant_id'] ?? $data['tenantId']);
+        $tenant = (string) ($row['tenant_id'] ?? $job->tenantId);
+        $this->files->store()->updateAsset($fileId, ['processing_state' => 'processing', 'updated_at' => Support::nowIso()]);
         if (str_starts_with($mime, 'image/') || Mime::family($mime) === 'image') {
             $format = $mime === 'image/jpeg' ? 'jpeg' : 'png';
-            $rendered = Images::render($bytes, $ops, (int) $this->files->config['defaults']['thumbnailWidth'], (int) $this->files->config['processing']['imageMaxPixels'], $format, $format === 'jpeg' ? 90 : 80, false);
+            $rendered = Images::render($this->bytes($sourceKey), $ops, (int) $this->files->config['defaults']['thumbnailWidth'], (int) $this->files->config['processing']['imageMaxPixels'], $format, $format === 'jpeg' ? 90 : 80, false);
             $key = Keys::originalKey($tenant, $fileId, $rendered['mime']);
             $stored = $this->files->storage()->putObject($key, $rendered['bytes'], $rendered['mime']);
-            $this->files->store()->updateAsset($fileId, [
-                'detected_mime' => $rendered['mime'],
-                'bytes' => $stored['bytes'],
-                'checksum' => $stored['checksum'],
-                'original_object_key' => $key,
-                'processing_state' => 'ready',
-                'upload_state' => 'verified',
-                'updated_at' => Support::nowIso(),
-            ]);
+            $this->markOriginal($fileId, $key, $stored, $rendered['mime'], 'ready', true);
         } elseif ($mime === 'application/pdf') {
-            $source = $this->temp('pdf', $bytes, 'pdf');
-            $dest = $this->tempPath('out.pdf');
+            $source = $this->source($sourceKey, 'pdf', 'pdf');
+            $dest = $this->scratchPath('out', 'pdf');
             $remove = [];
             foreach ($ops as $op) {
                 if (($op['op'] ?? '') === 'pdf.removePages') {
@@ -262,177 +290,186 @@ final class Pipeline
                 }
             }
             Documents::removePdfPages($source, $remove, $dest);
-            $out = (string) file_get_contents($dest);
             $key = Keys::originalKey($tenant, $fileId, 'application/pdf');
-            $stored = $this->files->storage()->putObject($key, $out, 'application/pdf');
-            $this->files->store()->updateAsset($fileId, [
-                'bytes' => $stored['bytes'],
-                'checksum' => $stored['checksum'],
-                'original_object_key' => $key,
-                'processing_state' => 'ready',
-                'updated_at' => Support::nowIso(),
-            ]);
-            @unlink($source);
-            @unlink($dest);
+            $stored = $this->files->storage()->putObjectFile($key, $dest, 'application/pdf');
+            $this->markOriginal($fileId, $key, $stored, 'application/pdf', 'ready', true);
         } else {
-            $source = $this->temp('media', $bytes, 'bin');
-            $dest = $this->tempPath('out.mp4');
-            $filters = [];
-            $ss = null;
-            $to = null;
-            foreach ($ops as $op) {
-                if (($op['op'] ?? '') === 'video.resize') {
-                    $h = (int) $op['height'];
-                    $w = isset($op['width']) ? (int) $op['width'] : 0;
-                    $filters[] = $w > 0 ? 'scale=' . $w . ':' . $h : 'scale=-2:' . $h;
-                }
-                if (($op['op'] ?? '') === 'video.crop') {
-                    $filters[] = 'crop=' . (int) $op['width'] . ':' . (int) $op['height'] . ':' . (int) $op['x'] . ':' . (int) $op['y'];
-                }
-                if (($op['op'] ?? '') === 'video.trim') {
-                    $ss = ((int) $op['startMs']) / 1000;
-                    $to = ((int) $op['endMs']) / 1000;
-                }
+            $ffmpeg = (string) $this->files->config['processing']['ffmpegPath'];
+            $ffprobe = (string) $this->files->config['processing']['ffprobePath'];
+            if (!Media::available($ffmpeg)) {
+                throw \Filevora\fail('FFMPEG_NOT_FOUND');
+            }
+            $source = $this->source($sourceKey, 'media', 'bin');
+            $duration = Media::available($ffprobe) ? Media::durationMs(Media::probe($ffprobe, $source)) : 0;
+            $dest = $this->scratchPath('out', 'mp4');
+            [$filters, $ss, $to] = $this->trimAndFilters($ops);
+            if ($ss !== null && $to !== null && $to > $ss) {
+                $duration = (int) round(($to - $ss) * 1000);
             }
             $args = ['-y'];
             if ($ss !== null) {
-                $args[] = '-ss';
-                $args[] = (string) $ss;
+                array_push($args, '-ss', (string) $ss);
             }
-            $args[] = '-i';
-            $args[] = $source;
+            array_push($args, '-i', $source);
             if ($to !== null) {
-                $args[] = '-to';
-                $args[] = (string) $to;
+                array_push($args, '-to', (string) $to);
             }
             if ($filters !== []) {
-                $args[] = '-vf';
-                $args[] = implode(',', $filters);
+                array_push($args, '-vf', implode(',', $filters));
             }
-            array_push($args, '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-an', $dest);
-            Media::run((string) $this->files->config['processing']['ffmpegPath'], $args, (int) $this->files->config['queue']['timeoutSeconds']);
-            $out = (string) file_get_contents($dest);
+            array_push($args, '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', $dest);
+            Media::run($ffmpeg, $args, (int) $this->files->config['queue']['timeoutSeconds'], $this->mediaHooks($fileId, $duration));
             $key = Keys::originalKey($tenant, $fileId, 'video/mp4');
-            $stored = $this->files->storage()->putObject($key, $out, 'video/mp4');
-            $this->files->store()->updateAsset($fileId, [
-                'detected_mime' => 'video/mp4',
-                'bytes' => $stored['bytes'],
-                'checksum' => $stored['checksum'],
-                'original_object_key' => $key,
-                'processing_state' => 'ready',
-                'updated_at' => Support::nowIso(),
-            ]);
-            @unlink($source);
-            @unlink($dest);
+            $stored = $this->files->storage()->putObjectFile($key, $dest, 'video/mp4');
+            $this->markOriginal($fileId, $key, $stored, 'video/mp4', 'ready', true);
         }
         $this->files->emitWebhook($fileId, 'transform.completed');
 
         return ['variants' => ['_original'], 'processingState' => 'ready'];
     }
 
-    /** @param array<string, mixed> $data */
-    private function webhook(array $data): array
+    /**
+     * @param array{bytes:int,checksum:?string} $stored
+     */
+    private function markOriginal(string $fileId, string $key, array $stored, string $mime, string $processingState, bool $verifyUpload): void
     {
-        $payload = $data['payload'] ?? [];
+        $update = [
+            'detected_mime' => $mime,
+            'bytes' => $stored['bytes'],
+            'checksum' => $stored['checksum'],
+            'original_object_key' => $key,
+            'processing_state' => $processingState,
+            'updated_at' => Support::nowIso(),
+        ];
+        if ($verifyUpload) {
+            $update['upload_state'] = 'verified';
+        }
+        $this->files->store()->updateAsset($fileId, $update);
+    }
+
+    /** @param list<array<string, mixed>> $ops @return array{0:list<string>,1:?float,2:?float} */
+    private function trimAndFilters(array $ops): array
+    {
+        $filters = [];
+        $ss = null;
+        $to = null;
+        foreach ($ops as $op) {
+            if (($op['op'] ?? '') === 'video.resize') {
+                $height = (int) $op['height'];
+                if ($height > (int) $this->files->config['processing']['videoMaxOutputHeight']) {
+                    throw \Filevora\fail('INVALID_RECIPE');
+                }
+                $filters[] = isset($op['width']) ? 'scale=' . (int) $op['width'] . ':' . $height : 'scale=-2:' . $height;
+            }
+            if (($op['op'] ?? '') === 'video.crop') {
+                $filters[] = 'crop=' . (int) $op['width'] . ':' . (int) $op['height'] . ':' . (int) $op['x'] . ':' . (int) $op['y'];
+            }
+            if (($op['op'] ?? '') === 'video.trim') {
+                $ss = ((int) $op['startMs']) / 1000;
+                $to = ((int) $op['endMs']) / 1000;
+            }
+        }
+
+        return [$filters, $ss, $to];
+    }
+
+    private function webhook(Job $job): array
+    {
+        $payload = $job->payload;
         $url = (string) ($payload['url'] ?? '');
         $secret = (string) ($payload['secret'] ?? '');
         $body = (string) ($payload['body'] ?? '');
         if ($url === '' || $secret === '' || $body === '') {
             return ['delivered' => false];
         }
-        $ok = Webhook::post($url, $secret, (string) ($payload['event'] ?? 'processing.completed'), $body);
+        $ok = Webhook::post($url, $secret, (string) ($payload['event'] ?? 'processing.completed'), $body, $this->files->httpClient());
 
         return ['delivered' => $ok];
     }
 
-    /** @param array<string, mixed> $data */
-    private function describe(array $data): array
+    private function describe(Job $job): array
     {
-        $this->files->runDescription((string) $data['fileId'], (bool) ($data['payload']['allowOriginal'] ?? false));
+        $this->files->runDescription($job->fileId, (bool) ($job->payload['allowOriginal'] ?? false));
 
         return ['described' => true];
     }
 
-    /** @param array<string, mixed> $data */
-    private function merge(array $data): array
+    private function merge(Job $job): array
     {
-        $fileId = (string) $data['fileId'];
+        $fileId = $job->fileId;
         $row = $this->files->store()->getAsset($fileId);
+        if ($row === null) {
+            throw \Filevora\fail('ASSET_NOT_FOUND');
+        }
+        $this->files->store()->updateAsset($fileId, ['processing_state' => 'processing', 'updated_at' => Support::nowIso()]);
         $paths = [];
-        foreach ($data['payload']['sourceIds'] ?? [] as $sourceId) {
+        foreach ($job->payload['sourceIds'] ?? [] as $sourceId) {
             $source = $this->files->store()->getAsset((string) $sourceId);
             if ($source === null || empty($source['original_object_key'])) {
                 throw \Filevora\fail('ASSET_NOT_FOUND');
             }
-            $path = $this->temp('pdf', $this->files->storage()->getObject((string) $source['original_object_key']), 'pdf');
-            $paths[] = $path;
+            $paths[] = $this->source((string) $source['original_object_key'], 'pdf', 'pdf');
         }
-        $dest = $this->tempPath('merged.pdf');
+        $dest = $this->scratchPath('merged', 'pdf');
         Documents::mergePdfs($paths, $dest);
-        $bytes = (string) file_get_contents($dest);
         $key = Keys::originalKey((string) $row['tenant_id'], $fileId, 'application/pdf');
-        $stored = $this->files->storage()->putObject($key, $bytes, 'application/pdf');
-        $this->files->store()->updateAsset($fileId, [
-            'bytes' => $stored['bytes'],
-            'checksum' => $stored['checksum'],
-            'original_object_key' => $key,
-            'upload_state' => 'verified',
-            'processing_state' => 'ready',
-            'updated_at' => Support::nowIso(),
-        ]);
-        foreach ($paths as $path) {
-            @unlink($path);
-        }
-        @unlink($dest);
+        $stored = $this->files->storage()->putObjectFile($key, $dest, 'application/pdf');
+        $this->markOriginal($fileId, $key, $stored, 'application/pdf', 'ready', true);
         $this->files->emitWebhook($fileId, 'processing.completed');
 
         return ['assetId' => $fileId, 'processingState' => 'ready'];
     }
 
-    /** @param array<string, mixed> $data */
-    private function split(array $data): array
+    private function split(Job $job): array
     {
-        $source = $this->files->store()->getAsset((string) $data['fileId']);
+        $source = $this->files->store()->getAsset($job->fileId);
         if ($source === null) {
             throw \Filevora\fail('ASSET_NOT_FOUND');
         }
-        $path = $this->temp('pdf', $this->files->storage()->getObject((string) $source['original_object_key']), 'pdf');
+        $this->files->store()->updateAsset($job->fileId, ['processing_state' => 'processing', 'updated_at' => Support::nowIso()]);
+        $path = $this->source((string) $source['original_object_key'], 'pdf', 'pdf');
         $ids = [];
-        foreach ($data['payload']['outputs'] ?? [] as $output) {
-            $dest = $this->tempPath('split.pdf');
+        foreach ($job->payload['outputs'] ?? [] as $output) {
+            $dest = $this->scratchPath('split', 'pdf');
             Documents::splitPdf($path, array_map('intval', $output['pages'] ?? []), $dest);
-            $bytes = (string) file_get_contents($dest);
             $assetId = (string) $output['assetId'];
             $target = $this->files->store()->getAsset($assetId);
+            if ($target === null) {
+                throw \Filevora\fail('ASSET_NOT_FOUND');
+            }
             $key = Keys::originalKey((string) $target['tenant_id'], $assetId, 'application/pdf');
-            $stored = $this->files->storage()->putObject($key, $bytes, 'application/pdf');
-            $this->files->store()->updateAsset($assetId, [
-                'bytes' => $stored['bytes'],
-                'checksum' => $stored['checksum'],
-                'original_object_key' => $key,
-                'upload_state' => 'verified',
-                'processing_state' => 'ready',
-                'updated_at' => Support::nowIso(),
-            ]);
+            $stored = $this->files->storage()->putObjectFile($key, $dest, 'application/pdf');
+            $this->markOriginal($assetId, $key, $stored, 'application/pdf', 'ready', true);
             $ids[] = $assetId;
-            @unlink($dest);
         }
-        $this->files->store()->updateAsset((string) $data['fileId'], ['processing_state' => 'ready', 'updated_at' => Support::nowIso()]);
-        @unlink($path);
-        $this->files->emitWebhook((string) $data['fileId'], 'processing.completed');
+        $this->files->store()->updateAsset($job->fileId, ['processing_state' => 'ready', 'updated_at' => Support::nowIso()]);
+        $this->files->emitWebhook($job->fileId, 'processing.completed');
 
         return ['assetIds' => $ids, 'processingState' => 'ready'];
     }
 
-    /** @param array<string, mixed> $data */
-    private function hold(array $data): array
+    private function hold(Job $job): array
     {
         if (($this->files->config['env'] ?? '') !== 'test') {
             throw \Filevora\fail('INVALID_RECIPE');
         }
-        $this->files->store()->updateAsset((string) $data['fileId'], ['processing_state' => 'processing']);
-        usleep((int) min((int) ($data['payload']['delayMs'] ?? 0), 10000) * 1000);
-        $this->files->store()->updateAsset((string) $data['fileId'], ['processing_state' => 'ready', 'updated_at' => Support::nowIso()]);
+        $this->files->store()->updateAsset($job->fileId, ['processing_state' => 'processing', 'updated_at' => Support::nowIso()]);
+        $delayMs = min((int) ($job->payload['delayMs'] ?? 0), 10000);
+        $steps = is_array($job->payload['steps'] ?? null) ? $job->payload['steps'] : [];
+        if ($steps !== []) {
+            $startedAtMs = (int) round(microtime(true) * 1000) - 250;
+            $sliceMs = max(1, intdiv($delayMs, count($steps) + 1));
+            foreach ($steps as $ratio) {
+                if ($this->isCancelled()) {
+                    throw \Filevora\fail('CANCELLED');
+                }
+                $this->files->queue()->recordProgress($job->fileId, (float) $ratio, $startedAtMs);
+                usleep($sliceMs * 1000);
+            }
+        } elseif ($delayMs > 0) {
+            usleep($delayMs * 1000);
+        }
+        $this->files->store()->updateAsset($job->fileId, ['processing_state' => 'ready', 'updated_at' => Support::nowIso()]);
 
         return ['held' => true];
     }
@@ -445,13 +482,38 @@ final class Pipeline
 
     private function putFileVariant(string $fileId, string $tenantId, string $name, string $bytes, string $mime, string $recipe, ?int $width, ?int $height, ?int $duration): void
     {
-        foreach ($this->files->store()->variants($fileId) as $existing) {
-            if ($existing['name'] === $name && $existing['recipe_id'] === $recipe && (int) $existing['recipe_version'] === 1 && ($existing['status'] ?? '') === 'ready') {
-                return;
-            }
+        if ($this->variantReady($fileId, $name, $recipe)) {
+            return;
         }
         $key = Keys::objectKey($tenantId, $fileId, $name, Mime::extensionForMime($mime));
         $stored = $this->files->storage()->putObject($key, $bytes, $mime);
+        $this->recordVariant($fileId, $name, $recipe, $key, $mime, $stored, $width, $height, $duration);
+    }
+
+    private function publishFile(string $fileId, string $tenantId, string $name, string $path, string $mime, string $recipe, ?int $width, ?int $height, ?int $duration): void
+    {
+        if ($this->variantReady($fileId, $name, $recipe)) {
+            return;
+        }
+        $key = Keys::objectKey($tenantId, $fileId, $name, Mime::extensionForMime($mime));
+        $stored = $this->files->storage()->putObjectFile($key, $path, $mime);
+        $this->recordVariant($fileId, $name, $recipe, $key, $mime, $stored, $width, $height, $duration);
+    }
+
+    private function variantReady(string $fileId, string $name, string $recipe): bool
+    {
+        foreach ($this->files->store()->variants($fileId) as $existing) {
+            if ($existing['name'] === $name && $existing['recipe_id'] === $recipe && (int) $existing['recipe_version'] === 1 && ($existing['status'] ?? '') === 'ready') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** @param array{bytes:int,checksum:string} $stored */
+    private function recordVariant(string $fileId, string $name, string $recipe, string $key, string $mime, array $stored, ?int $width, ?int $height, ?int $duration): void
+    {
         $this->files->store()->insertVariant([
             'id' => Support::createId('variant'),
             'file_id' => $fileId,
@@ -461,7 +523,7 @@ final class Pipeline
             'storage_key' => $key,
             'mime' => $mime,
             'bytes' => $stored['bytes'],
-            'checksum' => $stored['checksum'] ?? Support::sha256($bytes),
+            'checksum' => $stored['checksum'],
             'width' => $width,
             'height' => $height,
             'duration_ms' => $duration,
@@ -471,29 +533,20 @@ final class Pipeline
     }
 
     /** @param list<array<string, mixed>> $ops */
-    private function transcode(string $fileId, string $tenantId, string $name, string $bytes, array $ops, string $recipe): string
+    private function transcode(string $fileId, string $tenantId, string $name, string $key, array $ops, string $recipe): string
     {
         $ffmpeg = (string) $this->files->config['processing']['ffmpegPath'];
+        $ffprobe = (string) $this->files->config['processing']['ffprobePath'];
         if (!Media::available($ffmpeg)) {
             throw \Filevora\fail('FFMPEG_NOT_FOUND');
         }
-        $source = $this->temp('vid', $bytes, 'bin');
-        $dest = $this->tempPath($name . '.mp4');
-        $filters = [];
-        $ss = null;
-        $to = null;
-        foreach ($ops as $op) {
-            if ($op['op'] === 'video.resize') {
-                $height = (int) $op['height'];
-                if ($height > (int) $this->files->config['processing']['videoMaxOutputHeight']) {
-                    throw \Filevora\fail('INVALID_RECIPE');
-                }
-                $filters[] = isset($op['width']) ? 'scale=' . (int) $op['width'] . ':' . $height : 'scale=-2:' . $height;
-            }
-            if ($op['op'] === 'video.trim') {
-                $ss = ((int) $op['startMs']) / 1000;
-                $to = ((int) $op['endMs']) / 1000;
-            }
+        $source = $this->source($key, 'vid', 'bin');
+        $hasProbe = Media::available($ffprobe);
+        $duration = $hasProbe ? Media::durationMs(Media::probe($ffprobe, $source)) : 0;
+        $dest = $this->scratchPath($name, 'mp4');
+        [$filters, $ss, $to] = $this->trimAndFilters($ops);
+        if ($ss !== null && $to !== null && $to > $ss) {
+            $duration = (int) round(($to - $ss) * 1000);
         }
         $args = ['-y'];
         if ($ss !== null) {
@@ -506,24 +559,32 @@ final class Pipeline
         if ($filters !== []) {
             array_push($args, '-vf', implode(',', $filters));
         }
-        array_push($args, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', $dest);
-        Media::run($ffmpeg, $args, (int) $this->files->config['queue']['timeoutSeconds']);
-        $this->putFileVariant($fileId, $tenantId, $name, (string) file_get_contents($dest), 'video/mp4', $recipe, null, null, null);
-        @unlink($source);
-        @unlink($dest);
+        array_push($args, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', $dest);
+        Media::run($ffmpeg, $args, (int) $this->files->config['queue']['timeoutSeconds'], $this->mediaHooks($fileId, $duration));
+        $width = null;
+        $height = null;
+        $outDuration = $duration ?: null;
+        if ($hasProbe) {
+            $outProbe = Media::probe($ffprobe, $dest);
+            $outSize = Media::videoSize($outProbe);
+            $width = $outSize['width'] ?: null;
+            $height = $outSize['height'] ?: null;
+            $outDuration = Media::durationMs($outProbe) ?: $outDuration;
+        }
+        $this->publishFile($fileId, $tenantId, $name, $dest, 'video/mp4', $recipe, $width, $height, $outDuration);
 
         return $name;
     }
 
     /** @param list<array<string, mixed>> $ops @return list<string> */
-    private function stills(string $fileId, string $tenantId, string $bytes, array $ops, string $recipe): array
+    private function stills(string $fileId, string $tenantId, string $key, array $ops, string $recipe): array
     {
         $ffmpeg = (string) $this->files->config['processing']['ffmpegPath'];
         $ffprobe = (string) $this->files->config['processing']['ffprobePath'];
         if (!Media::available($ffmpeg)) {
             throw \Filevora\fail('FFMPEG_NOT_FOUND');
         }
-        $source = $this->temp('vid', $bytes, 'bin');
+        $source = $this->source($key, 'vid', 'bin');
         $duration = 0;
         if (Media::available($ffprobe)) {
             $duration = Media::durationMs(Media::probe($ffprobe, $source));
@@ -542,14 +603,13 @@ final class Pipeline
                 }
             }
         }
-        @unlink($source);
 
         return $names;
     }
 
     private function oneStill(string $fileId, string $tenantId, string $source, string $ffmpeg, int $atMs, int $width, string $name, string $recipe, int $duration): string
     {
-        $png = $this->tempPath($name . '.png');
+        $png = $this->scratchPath($name, 'png');
         $seconds = $duration > 0 ? min($atMs, max(0, $duration - 250)) / 1000 : $atMs / 1000;
         try {
             Media::run($ffmpeg, ['-y', '-ss', (string) $seconds, '-i', $source, '-frames:v', '1', $png], 60);
@@ -558,19 +618,18 @@ final class Pipeline
         }
         $rendered = Images::render((string) file_get_contents($png), [['op' => 'image.resize', 'width' => $width, 'fit' => 'contain']], $width, (int) $this->files->config['processing']['imageMaxPixels']);
         $this->putVariant($fileId, $tenantId, $name, $rendered, $recipe);
-        @unlink($png);
 
         return $name;
     }
 
     /** @param array<string, mixed> $op @return list<string> */
-    private function sprite(string $fileId, string $tenantId, string $bytes, array $op, string $recipe): array
+    private function sprite(string $fileId, string $tenantId, string $key, array $op, string $recipe): array
     {
         $columns = (int) ($op['columns'] ?? 4);
         $rows = (int) ($op['rows'] ?? 2);
         $cell = (int) ($op['cellWidth'] ?? 80);
         $count = $columns * $rows;
-        $stills = $this->stills($fileId, $tenantId, $bytes, [['op' => 'video.thumbnails', 'count' => $count, 'width' => $cell]], $recipe);
+        $stills = $this->stills($fileId, $tenantId, $key, [['op' => 'video.thumbnails', 'count' => $count, 'width' => $cell]], $recipe);
         $sheet = imagecreatetruecolor($columns * $cell, $rows * $cell);
         $black = imagecolorallocate($sheet, 0, 0, 0);
         imagefill($sheet, 0, 0, $black);
@@ -585,8 +644,7 @@ final class Pipeline
             if ($variant === null) {
                 continue;
             }
-            $cellBytes = $this->files->storage()->getObject((string) $variant['storage_key']);
-            $im = @imagecreatefromstring($cellBytes);
+            $im = @imagecreatefromstring($this->files->storage()->getObject((string) $variant['storage_key']));
             if ($im === false) {
                 continue;
             }
@@ -624,12 +682,13 @@ final class Pipeline
     }
 
     /** @param array<string, mixed> $op @return list<string> */
-    private function pdfPages(string $fileId, string $tenantId, string $bytes, array $op, string $recipe): array
+    private function pdfPages(string $fileId, string $tenantId, string $key, array $op, string $recipe): array
     {
         if (!Media::available('pdftoppm')) {
             throw \Filevora\fail('PROCESSOR_UNAVAILABLE', ['message' => 'PDF page images need pdftoppm from Poppler.']);
         }
-        $parsed = Documents::pdfText($bytes);
+        $source = $this->source($key, 'pdf', 'pdf');
+        $parsed = Documents::pdfText((string) file_get_contents($source));
         $count = max(1, count($parsed['pages']));
         $pages = $op['pages'] ?? null;
         if (!is_array($pages) || $pages === []) {
@@ -638,14 +697,12 @@ final class Pipeline
             }
             $pages = range(1, $count);
         }
-        $source = $this->temp('pdf', $bytes, 'pdf');
         $names = [];
         $format = (string) ($op['format'] ?? 'png');
         $dpi = (int) ($op['dpi'] ?? 72);
         $width = isset($op['width']) ? (int) $op['width'] : 0;
         foreach ($pages as $page) {
-            $dir = sys_get_temp_dir() . '/fvpage-' . bin2hex(random_bytes(3));
-            mkdir($dir);
+            $dir = $this->scratchDir('fvpage');
             Media::run('pdftoppm', ['-png', '-r', (string) $dpi, '-f', (string) $page, '-l', (string) $page, $source, $dir . '/page'], 20);
             $pngs = glob($dir . '/*.png') ?: [];
             if ($pngs === []) {
@@ -660,28 +717,28 @@ final class Pipeline
             $name = 'page-' . (int) $page;
             $this->putVariant($fileId, $tenantId, $name, $rendered, $recipe);
             $names[] = $name;
-            @unlink($pngs[0]);
-            @rmdir($dir);
         }
-        @unlink($source);
 
         return $names;
     }
 
-    private function audioFile(string $fileId, string $tenantId, string $bytes, string $name, string $format, int $bitrate, bool $loudnorm): void
+    private function audioFile(string $fileId, string $tenantId, string $key, string $name, string $format, int $bitrate, bool $loudnorm, string $recipe): void
     {
         $ffmpeg = (string) $this->files->config['processing']['ffmpegPath'];
+        $ffprobe = (string) $this->files->config['processing']['ffprobePath'];
         if (!Media::available($ffmpeg)) {
             throw \Filevora\fail('FFMPEG_NOT_FOUND');
         }
-        $source = $this->temp('aud', $bytes, 'bin');
+        $source = $this->source($key, 'aud', 'bin');
+        $hasProbe = Media::available($ffprobe);
+        $duration = $hasProbe ? Media::durationMs(Media::probe($ffprobe, $source)) : 0;
         $ext = match ($format) {
             'mp3' => 'mp3',
             'ogg' => 'ogg',
             'wav' => 'wav',
             default => 'm4a',
         };
-        $dest = $this->tempPath($name . '.' . $ext);
+        $dest = $this->scratchPath($name, $ext);
         $args = ['-y', '-i', $source, '-vn'];
         if ($loudnorm) {
             array_push($args, '-af', 'loudnorm=I=-23:TP=-1.5:LRA=11:print_format=summary');
@@ -699,15 +756,14 @@ final class Pipeline
             array_push($args, '-c:a', 'aac', '-b:a', $bitrate . 'k');
             $mime = 'audio/mp4';
         }
-        $args[] = $dest;
-        Media::run($ffmpeg, $args, (int) $this->files->config['queue']['timeoutSeconds']);
-        $this->putFileVariant($fileId, $tenantId, $name, (string) file_get_contents($dest), $mime, 'web-optimized', null, null, null);
-        @unlink($source);
-        @unlink($dest);
+        array_push($args, '-progress', 'pipe:1', '-nostats', $dest);
+        Media::run($ffmpeg, $args, (int) $this->files->config['queue']['timeoutSeconds'], $this->mediaHooks($fileId, $duration));
+        $outDuration = $hasProbe ? (Media::durationMs(Media::probe($ffprobe, $dest)) ?: ($duration ?: null)) : null;
+        $this->publishFile($fileId, $tenantId, $name, $dest, $mime, $recipe, null, null, $outDuration);
     }
 
     /** @param array<string, mixed> $op @return list<string> */
-    private function waveform(string $fileId, string $tenantId, string $bytes, array $op, string $recipe): array
+    private function waveform(string $fileId, string $tenantId, string $key, array $op, string $recipe): array
     {
         $ffmpeg = (string) $this->files->config['processing']['ffmpegPath'];
         if (!Media::available($ffmpeg)) {
@@ -715,42 +771,61 @@ final class Pipeline
         }
         $width = (int) ($op['width'] ?? 640);
         $height = (int) ($op['height'] ?? 120);
-        $peaks = (int) ($op['peaks'] ?? 100);
-        $source = $this->temp('aud', $bytes, 'bin');
-        $png = $this->tempPath('wave.png');
+        $peaks = max(1, (int) ($op['peaks'] ?? 100));
+        $source = $this->source($key, 'aud', 'bin');
+        $png = $this->scratchPath('wave', 'png');
         Media::run($ffmpeg, ['-y', '-i', $source, '-filter_complex', 'aformat=channel_layouts=mono,showwavespic=s=' . $width . 'x' . $height . ':colors=0x1f6feb', '-frames:v', '1', $png], 60);
-        $this->putFileVariant($fileId, $tenantId, 'waveform', (string) file_get_contents($png), 'image/png', $recipe, $width, $height, null);
-        $raw = $this->tempPath('peaks.f32');
+        $this->publishFile($fileId, $tenantId, 'waveform', $png, 'image/png', $recipe, $width, $height, null);
+        $raw = $this->scratchPath('peaks', 'f32');
         Media::run($ffmpeg, ['-y', '-i', $source, '-ac', '1', '-ar', '8000', '-f', 'f32le', $raw], 60);
-        $samples = unpack('g*', (string) file_get_contents($raw)) ?: [];
-        $sampleList = array_values($samples);
-        $bucket = max(1, (int) floor(count($sampleList) / max(1, $peaks)));
-        $points = [];
-        for ($i = 0; $i < $peaks; $i++) {
-            $slice = array_slice($sampleList, $i * $bucket, $bucket);
-            if ($slice === []) {
-                $points[] = ['min' => 0, 'max' => 0];
-                continue;
-            }
-            $points[] = ['min' => round(min($slice), 3), 'max' => round(max($slice), 3)];
-        }
-        $this->putFileVariant($fileId, $tenantId, 'waveform-json', Support::json(['width' => $width, 'height' => $height, 'peaks' => $points]), 'application/json', $recipe, null, null, null);
-        @unlink($source);
-        @unlink($png);
-        @unlink($raw);
+        $this->putFileVariant($fileId, $tenantId, 'waveform-json', Support::json(['width' => $width, 'height' => $height, 'peaks' => $this->peaks($raw, $peaks)]), 'application/json', $recipe, null, null, null);
 
         return ['waveform', 'waveform-json'];
     }
 
-    private function audioDescribe(string $bytes): string
+    /**
+     * Streams little-endian float32 samples and keeps one min and max per bucket.
+     * Memory stays flat no matter how long the audio is.
+     *
+     * @return list<array{min:float,max:float}>
+     */
+    private function peaks(string $raw, int $peaks): array
+    {
+        $total = intdiv((int) filesize($raw), 4);
+        $bucket = max(1, intdiv($total, $peaks));
+        $mins = array_fill(0, $peaks, null);
+        $maxs = array_fill(0, $peaks, null);
+        $fh = fopen($raw, 'rb');
+        if ($fh === false) {
+            throw \Filevora\fail('PROCESSOR_UNAVAILABLE');
+        }
+        $index = 0;
+        while (($chunk = fread($fh, 4 * 65536)) !== false && $chunk !== '') {
+            foreach (unpack('g*', $chunk) ?: [] as $sample) {
+                $slot = intdiv($index, $bucket);
+                if ($slot < $peaks) {
+                    $mins[$slot] = $mins[$slot] === null ? $sample : min($mins[$slot], $sample);
+                    $maxs[$slot] = $maxs[$slot] === null ? $sample : max($maxs[$slot], $sample);
+                }
+                $index++;
+            }
+        }
+        fclose($fh);
+        $points = [];
+        for ($i = 0; $i < $peaks; $i++) {
+            $points[] = $mins[$i] === null ? ['min' => 0.0, 'max' => 0.0] : ['min' => round((float) $mins[$i], 3), 'max' => round((float) $maxs[$i], 3)];
+        }
+
+        return $points;
+    }
+
+    private function audioDescribe(string $key): string
     {
         $ffprobe = (string) $this->files->config['processing']['ffprobePath'];
         if (!Media::available($ffprobe)) {
             throw \Filevora\fail('FFMPEG_NOT_FOUND');
         }
-        $source = $this->temp('aud', $bytes, 'bin');
-        $probe = Media::probe($ffprobe, $source);
-        @unlink($source);
+        $probe = Media::probe($ffprobe, $this->source($key, 'aud', 'bin'));
         $audio = null;
         foreach ($probe['streams'] ?? [] as $stream) {
             if (($stream['codec_type'] ?? '') === 'audio') {
@@ -768,7 +843,8 @@ final class Pipeline
         ]);
     }
 
-    private function officePdf(string $bytes, string $mime): string
+    /** @return string Local path to the converted PDF. */
+    private function officePdf(string $key, string $mime): string
     {
         if (!Media::available('soffice')) {
             throw \Filevora\fail('PROCESSOR_UNAVAILABLE', ['message' => 'Office conversion needs LibreOffice (soffice).']);
@@ -780,24 +856,68 @@ final class Pipeline
             'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' => 'xlsx',
             default => 'docx',
         };
-        $dir = sys_get_temp_dir() . '/fvoffice-' . bin2hex(random_bytes(3));
-        mkdir($dir);
-        $source = $dir . '/input.' . $ext;
-        file_put_contents($source, $bytes);
-        Media::run('soffice', ['--headless', '--convert-to', 'pdf', '--outdir', $dir, $source], 60);
+        $dir = $this->scratchDir('fvoffice');
+        $input = $dir . '/input.' . $ext;
+        $this->files->storage()->getObjectToFile($key, $input);
+        Media::run('soffice', ['--headless', '--convert-to', 'pdf', '--outdir', $dir, $input], 60);
         $pdfs = glob($dir . '/*.pdf') ?: [];
         if ($pdfs === []) {
             throw \Filevora\fail('PROCESSOR_UNAVAILABLE');
         }
-        $pdf = (string) file_get_contents($pdfs[0]);
-        if (!str_starts_with($pdf, '%PDF-')) {
+        if (!str_starts_with((string) file_get_contents($pdfs[0], false, null, 0, 5), '%PDF-')) {
             throw \Filevora\fail('FFMPEG_FAILED', ['message' => 'LibreOffice did not write a PDF.']);
         }
-        @unlink($source);
-        @unlink($pdfs[0]);
-        @rmdir($dir);
 
-        return $pdf;
+        return $pdfs[0];
+    }
+
+    /**
+     * Builds FFmpeg progress, runner PID, and cancellation hooks matching
+     * packages/filevora/src/processors/ffmpeg.ts.
+     *
+     * @return array{
+     *     durationMs: int,
+     *     onPid: callable(int): void,
+     *     onProgress: callable(float): void,
+     *     shouldCancel: callable(): bool
+     * }
+     */
+    private function mediaHooks(string $fileId, int $durationMs, float $sliceStart = 0.0, float $sliceWeight = 1.0): array
+    {
+        $jobId = $this->currentJob === null ? '' : $this->currentJob->id;
+        $startedAtMs = 0;
+        $lastReported = -1.0;
+
+        return [
+            'durationMs' => $durationMs,
+            'onPid' => function (int $pid) use ($jobId): void {
+                if ($jobId !== '') {
+                    $this->files->queue()->recordRunnerPid($jobId, $pid);
+                }
+            },
+            'onProgress' => function (float $ratio) use ($fileId, $sliceStart, $sliceWeight, &$startedAtMs, &$lastReported): void {
+                if ($startedAtMs === 0) {
+                    $startedAtMs = (int) round(microtime(true) * 1000);
+                }
+                $overall = min(1.0, max(0.0, $sliceStart + ($ratio * $sliceWeight)));
+                if ($overall < 0.999 && $lastReported >= 0.0 && ($overall - $lastReported) < 0.05) {
+                    return;
+                }
+                $lastReported = $overall;
+                $this->files->queue()->recordProgress($fileId, $overall, $startedAtMs);
+            },
+            'shouldCancel' => fn (): bool => $this->isCancelled(),
+        ];
+    }
+
+    private function isCancelled(): bool
+    {
+        if ($this->currentJob === null) {
+            return false;
+        }
+        $row = $this->files->queue()->get($this->currentJob->id);
+
+        return ($row['state'] ?? '') === 'cancelled';
     }
 
     /** @param list<array<string, mixed>> $ops */
@@ -824,16 +944,56 @@ final class Pipeline
         return false;
     }
 
-    private function temp(string $prefix, string $bytes, string $ext): string
+    private function bytes(string $key): string
     {
-        $path = $this->tempPath($prefix . '.' . $ext);
-        file_put_contents($path, $bytes);
+        return $this->files->storage()->getObject($key);
+    }
+
+    /** Copies an object to a scratch file once per job and returns its path. */
+    private function source(string $key, string $prefix, string $ext): string
+    {
+        if (isset($this->sources[$key])) {
+            return $this->sources[$key];
+        }
+        $path = $this->scratchPath($prefix, $ext);
+        $this->files->storage()->getObjectToFile($key, $path);
+
+        return $this->sources[$key] = $path;
+    }
+
+    private function scratchPath(string $name, string $ext): string
+    {
+        $safe = preg_replace('/[^A-Za-z0-9_-]/', '', $name) ?: 'work';
+        $path = sys_get_temp_dir() . '/fv-' . bin2hex(random_bytes(8)) . '-' . $safe . '.' . $ext;
+        $this->scratch[] = $path;
 
         return $path;
     }
 
-    private function tempPath(string $name): string
+    private function scratchDir(string $prefix): string
     {
-        return rtrim((string) $this->files->config['processing']['tempDir'], '/') . '/filevora-' . bin2hex(random_bytes(4)) . '-' . $name;
+        $dir = sys_get_temp_dir() . '/' . $prefix . '-' . bin2hex(random_bytes(8));
+        if (!mkdir($dir, 0700)) {
+            throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        }
+        $this->scratch[] = $dir;
+
+        return $dir;
+    }
+
+    private function cleanup(): void
+    {
+        foreach ($this->scratch as $path) {
+            if (is_dir($path)) {
+                foreach (glob($path . '/*') ?: [] as $child) {
+                    @unlink($child);
+                }
+                @rmdir($path);
+            } elseif (is_file($path)) {
+                @unlink($path);
+            }
+        }
+        $this->scratch = [];
+        $this->sources = [];
     }
 }

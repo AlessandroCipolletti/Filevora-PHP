@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Filevora\Storage;
 
+use GuzzleHttp\Psr7\Stream;
+use Psr\Http\Message\StreamInterface;
+
 /**
  * S3-compatible storage using AWS Signature Version 4 over HTTP.
  * Credentials come from the resolved config. Nothing is logged.
@@ -36,9 +39,95 @@ final class S3Storage implements Storage
         return ['key' => $key, 'bytes' => strlen($body), 'etag' => $sum, 'checksum' => $sum];
     }
 
+    public function putObjectFile(string $key, string $path, string $contentType): array
+    {
+        $this->raw('PUT', $key, '', ['content-type' => $contentType ?: 'application/octet-stream'], [], $path);
+        $sum = hash_file('sha256', $path);
+
+        return ['key' => $key, 'bytes' => (int) filesize($path), 'etag' => $sum, 'checksum' => $sum];
+    }
+
+    public function putObjectStream(string $key, StreamInterface $stream, string $contentType): array
+    {
+        $tmp = $this->tempFile();
+        try {
+            $out = fopen($tmp, 'wb');
+            if ($out === false) {
+                throw \Filevora\fail('STORAGE_UNAVAILABLE');
+            }
+            Streams::copy($stream, $out);
+            fclose($out);
+
+            return $this->putObjectFile($key, $tmp, $contentType);
+        } finally {
+            @unlink($tmp);
+        }
+    }
+
     public function getObject(string $key): string
     {
         return $this->request('GET', $key);
+    }
+
+    public function getObjectToFile(string $key, string $path): int
+    {
+        try {
+            $this->raw('GET', $key, '', [], [], null, $path);
+        } catch (\Throwable $error) {
+            @unlink($path);
+
+            throw $error;
+        }
+
+        return (int) filesize($path);
+    }
+
+    /**
+     * Downloads the object to a temp file and streams it from there. The temp file
+     * is unlinked as soon as it is open. On POSIX the handle keeps the data.
+     */
+    public function openRead(string $key): StreamInterface
+    {
+        $tmp = $this->tempFile();
+        $this->getObjectToFile($key, $tmp);
+
+        return $this->openAndForget($tmp);
+    }
+
+    /** Downloads exactly the requested byte range with an HTTP Range header. */
+    public function openRange(string $key, int $start, int $length): StreamInterface
+    {
+        $tmp = $this->tempFile();
+        try {
+            $this->raw('GET', $key, '', ['range' => 'bytes=' . $start . '-' . ($start + $length - 1)], [], null, $tmp);
+        } catch (\Throwable $error) {
+            @unlink($tmp);
+
+            throw $error;
+        }
+
+        return $this->openAndForget($tmp);
+    }
+
+    private function openAndForget(string $path): StreamInterface
+    {
+        $fh = @fopen($path, 'rb');
+        @unlink($path);
+        if ($fh === false) {
+            throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        }
+
+        return new Stream($fh);
+    }
+
+    private function tempFile(): string
+    {
+        $tmp = tempnam(sys_get_temp_dir(), 'fvs3');
+        if ($tmp === false) {
+            throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        }
+
+        return $tmp;
     }
 
     public function headObject(string $key): ?array
@@ -110,12 +199,23 @@ final class S3Storage implements Storage
 
     public function concat(array $keys, string $destKey, string $contentType): array
     {
-        $body = '';
-        foreach ($keys as $key) {
-            $body .= $this->getObject($key);
-        }
+        $tmp = $this->tempFile();
+        try {
+            $out = fopen($tmp, 'wb');
+            if ($out === false) {
+                throw \Filevora\fail('STORAGE_UNAVAILABLE');
+            }
+            foreach ($keys as $key) {
+                $in = $this->openRead($key);
+                Streams::copy($in, $out);
+                $in->close();
+            }
+            fclose($out);
 
-        return $this->putObject($destKey, $body, $contentType);
+            return $this->putObjectFile($destKey, $tmp, $contentType);
+        } finally {
+            @unlink($tmp);
+        }
     }
 
     public function close(): void
@@ -194,8 +294,16 @@ final class S3Storage implements Storage
         return $body;
     }
 
-    /** @return array{0:string,1:array<string,string>} */
-    private function raw(string $method, string $key, string $body = '', array $headers = [], array $query = []): array
+    /**
+     * Signs and sends one request. A file path in $uploadPath streams the request
+     * body from disk. A file path in $downloadPath streams the response body to disk.
+     * Otherwise the response body is returned as a string.
+     *
+     * @param array<string, string> $headers
+     * @param array<string, string> $query
+     * @return array{0:string,1:array<string,string>}
+     */
+    private function raw(string $method, string $key, string $body = '', array $headers = [], array $query = [], ?string $uploadPath = null, ?string $downloadPath = null): array
     {
         $endpoint = rtrim((string) ($this->s3['endpoint'] ?? ''), '/');
         $bucket = (string) $this->s3['bucket'];
@@ -207,17 +315,17 @@ final class S3Storage implements Storage
         $host = (string) parse_url($endpoint, PHP_URL_HOST);
         $scheme = (string) (parse_url($endpoint, PHP_URL_SCHEME) ?: 'https');
         $port = parse_url($endpoint, PHP_URL_PORT);
-        $encodedKey = implode('/', array_map('rawurlencode', explode('/', $key)));
+        $encodedKey = $key === '' ? '' : implode('/', array_map('rawurlencode', explode('/', $key)));
         if ($pathStyle) {
-            $canonicalUri = '/' . $bucket . ($encodedKey !== '' ? '/' . $encodedKey : '');
+            $canonicalUri = '/' . $bucket . ($key === '' ? '' : '/' . $encodedKey);
             $urlHost = $host . ($port ? ':' . $port : '');
         } else {
-            $canonicalUri = '/' . ($encodedKey !== '' ? $encodedKey : '');
+            $canonicalUri = '/' . $encodedKey;
             $urlHost = $bucket . '.' . $host . ($port ? ':' . $port : '');
         }
         $amzDate = gmdate('Ymd\THis\Z');
         $date = gmdate('Ymd');
-        $payloadHash = hash('sha256', $body);
+        $payloadHash = $uploadPath !== null ? hash_file('sha256', $uploadPath) : hash('sha256', $body);
         $signedHeaders = ['host' => $urlHost, 'x-amz-content-sha256' => $payloadHash, 'x-amz-date' => $amzDate];
         if (!empty($this->s3['sessionToken'])) {
             $signedHeaders['x-amz-security-token'] = (string) $this->s3['sessionToken'];
@@ -252,32 +360,65 @@ final class S3Storage implements Storage
         if ($canonicalQuery !== []) {
             $url .= '?' . implode('&', $canonicalQuery);
         }
+        $sink = $downloadPath !== null ? @fopen($downloadPath, 'wb') : fopen('php://temp', 'w+b');
+        if ($sink === false) {
+            throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        }
+        $input = null;
+        $headerText = '';
         $ch = curl_init($url);
-        curl_setopt_array($ch, [
+        $options = [
             CURLOPT_CUSTOMREQUEST => $method,
             CURLOPT_HTTPHEADER => $headerLines,
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HEADER => true,
-            CURLOPT_POSTFIELDS => $method === 'GET' || $method === 'HEAD' ? null : $body,
+            CURLOPT_FILE => $sink,
+            CURLOPT_HEADERFUNCTION => static function ($curl, string $line) use (&$headerText): int {
+                $headerText .= $line;
+
+                return strlen($line);
+            },
             CURLOPT_NOBODY => $method === 'HEAD',
-        ]);
-        $raw = curl_exec($ch);
-        if ($raw === false) {
-            $err = curl_error($ch);
-            curl_close($ch);
-            throw \Filevora\fail('STORAGE_UNAVAILABLE', ['message' => 'Object storage is unavailable.', 'context' => ['curl' => $err]]);
+        ];
+        if ($uploadPath !== null) {
+            $input = @fopen($uploadPath, 'rb');
+            if ($input === false) {
+                curl_close($ch);
+                fclose($sink);
+                throw \Filevora\fail('STORAGE_UNAVAILABLE');
+            }
+            $options[CURLOPT_UPLOAD] = true;
+            $options[CURLOPT_INFILE] = $input;
+            $options[CURLOPT_INFILESIZE] = (int) filesize($uploadPath);
+        } elseif ($method !== 'GET' && $method !== 'HEAD') {
+            $options[CURLOPT_POSTFIELDS] = $body;
         }
+        curl_setopt_array($ch, $options);
+        $ok = curl_exec($ch);
+        $err = curl_error($ch);
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        $headerSize = (int) curl_getinfo($ch, CURLINFO_HEADER_SIZE);
         curl_close($ch);
-        $headerText = substr((string) $raw, 0, $headerSize);
-        $respBody = substr((string) $raw, $headerSize);
-        if ($status >= 400) {
+        if (is_resource($input)) {
+            fclose($input);
+        }
+        if ($ok === false || $status >= 400) {
+            fclose($sink);
+            if ($downloadPath !== null) {
+                @unlink($downloadPath);
+            }
+            if ($ok === false) {
+                throw \Filevora\fail('STORAGE_UNAVAILABLE', ['message' => 'Object storage is unavailable.', 'context' => ['curl' => $err]]);
+            }
+
             throw \Filevora\fail('STORAGE_UNAVAILABLE', [
                 'message' => 'Object storage is unavailable.',
                 'context' => ['httpStatus' => $status],
             ]);
         }
+        $respBody = '';
+        if ($downloadPath === null) {
+            rewind($sink);
+            $respBody = (string) stream_get_contents($sink);
+        }
+        fclose($sink);
         $parsed = [];
         foreach (preg_split("/\r\n|\n|\r/", $headerText) ?: [] as $line) {
             $pos = strpos($line, ':');

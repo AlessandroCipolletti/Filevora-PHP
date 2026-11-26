@@ -25,6 +25,7 @@ final class LiteStore implements Store
     /** @var array<string, list<array{tag:string,category:string}>> */
     private array $tags = [];
     private bool $loaded = false;
+    private ?string $generation = null;
 
     public function __construct(private Storage $storage)
     {
@@ -81,6 +82,18 @@ final class LiteStore implements Store
         $this->load();
 
         return $this->sessions[$sessionId] ?? null;
+    }
+
+    public function sessionForFile(string $fileId): ?array
+    {
+        $this->load();
+        foreach ($this->sessions as $session) {
+            if (($session['file_id'] ?? '') === $fileId) {
+                return $session;
+            }
+        }
+
+        return null;
     }
 
     public function sessionByIdempotency(string $tenantId, string $key): ?array
@@ -211,7 +224,8 @@ final class LiteStore implements Store
 
     private function load(): void
     {
-        if ($this->loaded) {
+        $gen = $this->readGeneration();
+        if ($this->loaded && $this->generation === $gen) {
             return;
         }
         $this->files = $this->readTable('files', false);
@@ -219,6 +233,20 @@ final class LiteStore implements Store
         $this->parts = $this->readTable('parts', true);
         $this->variants = $this->readVariants();
         $this->loaded = true;
+        $this->generation = $gen;
+    }
+
+    private function readGeneration(): string
+    {
+        try {
+            if ($this->storage->headObject('.filevora/generation') === null) {
+                return '0';
+            }
+
+            return trim($this->storage->getObject('.filevora/generation')) ?: '0';
+        } catch (\Throwable) {
+            return '0';
+        }
     }
 
     /** @return array<string, mixed> */
@@ -324,5 +352,6 @@ final class LiteStore implements Store
         }
         $next = (string) (((int) $current) + 1);
         $this->storage->putObject($genKey, $next, 'text/plain');
+        $this->generation = $next;
     }
 }

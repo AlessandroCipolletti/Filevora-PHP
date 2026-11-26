@@ -1,39 +1,52 @@
 # HTTP
 
-`createFilesHandler` requires `files`, `authenticate`, `authorize`, and `policy`.
+`createFilesHandler(array $options)` returns `Filevora\Http\Handler`. It implements PSR-15 `RequestHandlerInterface`. Requests and responses are PSR-7 objects from `psr/http-message`. Bodies are PSR-7 streams.
+
+Required options: `files`, `authenticate`, `authorize`, `policy`. Optional: `basePath`, `health`.
 
 ```php
+use function Filevora\Http\createFilesHandler;
+use Psr\Http\Message\ServerRequestInterface;
+
 $handler = createFilesHandler([
     'files' => $files,
     'basePath' => '/api/files',
     'health' => true,
-    'authenticate' => static function (\Filevora\Http\Request $request): ?array {
-        $id = $request->header('x-user');
-        $tenantId = $request->header('x-tenant');
-        if (!$id || !$tenantId) {
+    'authenticate' => static function (ServerRequestInterface $request): ?array {
+        $id = $request->getHeaderLine('x-user');
+        $tenantId = $request->getHeaderLine('x-tenant');
+        if ($id === '' || $tenantId === '') {
             return null;
         }
+
         return ['id' => $id, 'tenantId' => $tenantId];
     },
     'authorize' => static fn (array $args): bool => true,
-    'policy' => static fn (\Filevora\Http\Request $request): array => [],
+    'policy' => static fn (ServerRequestInterface $request): array => [],
 ]);
 
-$response = $handler->handle(\Filevora\Http\Request::fromGlobals());
-$response->send();
+// Plain PHP: build the request from globals, handle it, and echo the response.
+$handler->serveGlobals();
+
+// Any PSR-7 host: pass its request and send the returned response yourself.
+$response = $handler->handle($psr7Request);
 ```
 
-Order inside `handle`:
+`handle()` never throws for a `FileSdkError`. It converts the error to a JSON response. Other throwables become `INVALID_CONFIG` with a generic message. The message is included only when `env` is `test`.
+
+## Order inside `handle`
 
 1. Strip `basePath`.
-2. `GET /health` when `health` is true. No principal. Runs `doctor()`. 200 when `ok`, otherwise 503.
+2. `GET /health` when `health` is true. No principal. Runs `doctor()`. Returns 200 when `ok`, otherwise 503.
 3. `GET /content/:token` and `GET /public/:assetId/:version`. No principal.
-4. `authenticate`. Missing `id` or `tenantId` is `UNAUTHORIZED` (401).
-5. Match the route or `NOT_FOUND` (404).
-6. `authorize`. `false` is `FORBIDDEN` (403). The callback receives `principal`, `operation`, and `request`.
-7. `policy` runs only for `POST /sessions`.
+4. `authenticate($request)`. It must return an array with non-empty `id` and `tenantId`. Otherwise `UNAUTHORIZED` (401).
+5. Match the route, or `NOT_FOUND` (404).
+6. `authorize(['principal' => ..., 'operation' => ..., 'request' => ...])`. Returning `false` is `FORBIDDEN` (403).
+7. `policy($request)` runs only for `POST /sessions`. Its array is passed as `ctx['policy']`.
 
-JSON bodies larger than 1000000 bytes are rejected. A missing JSON object becomes `[]`.
+The tenant always comes from `authenticate`. A `tenantId` or `ownerId` in the body is ignored. A test asserts this in [tests/Feature/HttpHandlerTest.php](../../tests/Feature/HttpHandlerTest.php).
+
+JSON bodies larger than 1,000,000 bytes are refused with `FILE_TOO_LARGE`. Part uploads are not JSON. They are streamed to storage, so they have no such limit. A missing JSON object becomes `[]`. GET, PUT, and DELETE do not parse a JSON body.
 
 ## Status codes
 
@@ -45,7 +58,7 @@ JSON bodies larger than 1000000 bytes are rejected. A missing JSON object become
 
 `POST /sessions/:id/complete` body is `{ "file": { ...record } }`. Abort body is `{ "aborted": true }`. Delete body is `{ "deleted": true }`.
 
-Errors are the `FileSdkError` JSON. The response header `x-request-id` matches `requestId`.
+Errors are the `FileSdkError` JSON: `code`, `message`, `category`, `retryable`, `requestId`, and optionally `context` and `resolution`. The response header `x-request-id` matches `requestId`.
 
 ## Routes
 
@@ -55,7 +68,7 @@ Paths are after `basePath`. `:params` are one path segment.
 | --- | --- | --- | --- |
 | POST | `/sessions` | `session.create` | `createUploadSession` |
 | GET | `/sessions/:sessionId` | `session.read` | `getUploadSession` |
-| PUT | `/sessions/:sessionId/parts/:partNumber` | `session.write` | `writePart` (raw body) |
+| PUT | `/sessions/:sessionId/parts/:partNumber` | `session.write` | `writePart` (PSR-7 body stream) |
 | POST | `/sessions/:sessionId/complete` | `session.complete` | `completeUpload` |
 | POST | `/sessions/:sessionId/abort` | `session.abort` | `abortUpload` |
 | GET | `/assets` | `file.list` | `listAssetIds` |
@@ -65,7 +78,7 @@ Paths are after `basePath`. `:params` are one path segment.
 | GET | `/files` | `file.list` | `list` |
 | POST | `/files/semantic-search` | `file.list` | `semanticSearch` |
 | GET | `/files/:fileId/versions` | `delivery.sign` | `getDeliveryUrls` |
-| GET | `/files/:fileId/progress` | `job.read` | `processingSnapshot` |
+| GET | `/files/:fileId/progress` | `job.read` | `watchProgress` (SSE) or `processingSnapshot` (JSON) |
 | POST | `/files/:fileId/delivery` | `delivery.sign` | `getDeliveryUrls` |
 | PUT | `/files/:fileId/visibility` | `file.visibility` | `setVisibility` |
 | POST | `/files/:fileId/revoke-urls` | `delivery.revoke` | `revokeUrls` |
@@ -80,10 +93,17 @@ Paths are after `basePath`. `:params` are one path segment.
 
 `POST /sessions` also adds `partUrlTemplate`, `completeUrl`, and `partUrls`.
 
-`GET /content/:token` is `attachment` and `private, no-store`. `GET /public/:assetId/:version` is `inline` and `public, max-age=60`. Range header must be `bytes=START-END` or `bytes=START-`. A bad range is `INVALID_CONFIG`.
+`GET /content/:token` is `attachment` and `private, no-store`. `GET /public/:assetId/:version` is `inline` and `public, max-age=60`. A `Range` header must be `bytes=START-END` or `bytes=START-`. A bad range is `INVALID_CONFIG`. A range response streams only the requested bytes through `openRange`.
 
 `GET /files/:id` passes `detailed: true` in stored mode, or when the query `detailed=true`.
 
-Progress is JSON. See [gaps.md](gaps.md).
+`GET /files/:fileId/progress` verifies asset access upfront (so `404` and `403` remain standard JSON errors), then negotiates content type:
 
-Specific paths are registered before `/files/:fileId`, so `/files/batch` is not captured as an id.
+- Browser `EventSource`, `Accept: text/event-stream`, `*/*`, or omitted `Accept`: responds `200 text/event-stream; charset=utf-8` with `cache-control: no-store` and `x-accel-buffering: no`, streaming `data: {...}\n\n` frames from `SseStream` until `phase` is `completed` or `failed`. `Emitter` drains output buffers and flushes every frame immediately.
+- `Accept: application/json` (without `text/event-stream`) or `?format=json`: responds `200 application/json` with a single `processingSnapshot`. See [gaps.md](gaps.md) for PHP-FPM concurrency considerations.
+
+Specific paths are matched before `/files/:fileId`, so `/files/batch` is not captured as an id.
+
+## Writing a PSR-7 body
+
+The part route reads `$request->getBody()` directly. The host must not parse the body first. A framework that reads the body into a string before the handler runs still works, but it loses streaming. Check that the bytes match the declared part size: a wrong length returns `UPLOAD_SIZE_MISMATCH`.

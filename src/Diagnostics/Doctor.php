@@ -19,7 +19,7 @@ final class Doctor
     public function report(): array
     {
         $checks = [];
-        $php = PHP_VERSION_ID >= 80200;
+        $php = version_compare(PHP_VERSION, '8.2.0', '>=');
         $checks[] = $this->check('php', true, $php ? 'pass' : 'fail', $php ? 'PHP ' . PHP_VERSION : 'PHP 8.2 or newer is required.', $php ? null : 'DOCTOR_PHP');
         $checks[] = $this->check('config', true, 'pass', 'Configuration resolved.', null);
         $mode = $this->files->config['metadata']['mode'];

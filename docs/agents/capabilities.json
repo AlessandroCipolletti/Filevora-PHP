@@ -33,7 +33,7 @@
     "mime-sniff": "tested",
     "image-thumbnail-gd": "tested",
     "pdf-text": "tested",
-    "video-audio-ffmpeg": "implemented",
+    "video-audio-ffmpeg": "tested",
     "pdf-merge-split": "implemented",
     "office-soffice": "implemented",
     "delivery-hmac": "tested",
@@ -45,24 +45,24 @@
     "list-asset-ids": "tested",
     "semantic-search": "partial",
     "gemini-descriptions": "implemented",
-    "webhooks": "implemented",
+    "webhooks": "tested",
     "retention": "partial",
     "clamav": "implemented",
     "exif-strip": "unsupported",
     "remote-import": "partial",
     "direct-upload": "implemented",
     "worker-redis": "implemented",
-    "worker-filesystem-queue": "implemented",
+    "worker-filesystem-queue": "tested",
     "bullmq-compatible-queue": "unsupported",
-    "sse-progress": "unsupported",
+    "sse-progress": "tested",
     "doctor": "tested",
     "cli": "tested",
     "mcp": "partial",
     "react-adapters": "unsupported"
   },
   "notes": [
-    "tested means php tests/run.php asserts the behavior.",
-    "partial and unsupported are described in docs/agents/gaps.md.",
+    "tested means a PHPUnit test with #[Group('cap:<name>')] asserts the behavior. composer test runs them. Unit/CapabilityManifestTest checks the link.",
+    "partial, implemented and unsupported are described in docs/agents/gaps.md.",
     "Do not copy TypeScript examples that depend on BullMQ, Sharp, pdf-lib, or React."
   ]
 }

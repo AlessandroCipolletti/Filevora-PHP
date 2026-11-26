@@ -9,7 +9,13 @@
     "ext-ctype": "*",
     "ext-hash": "*",
     "ext-json": "*",
-    "ext-mbstring": "*"
+    "ext-mbstring": "*",
+    "guzzlehttp/psr7": "^2.7",
+    "psr/log": "^3.0",
+    "psr/http-client": "^1.0",
+    "psr/http-factory": "^1.1",
+    "psr/http-message": "^2.0",
+    "psr/http-server-handler": "^1.0"
   },
   "suggest": {
     "ext-curl": "S3, remote import, Gemini, and webhooks",
@@ -33,12 +39,27 @@
   "autoload-dev": {
     "psr-4": {
       "Filevora\\Tests\\": "tests/"
-    }
+    },
+    "files": [
+      "src/Testing/TestFiles.php"
+    ]
   },
   "bin": [
     "bin/filevora"
   ],
   "scripts": {
-    "test": "php tests/run.php"
+    "test": "phpunit",
+    "stan": "phpstan analyse --no-progress --memory-limit=1G",
+    "cs": "php-cs-fixer fix --dry-run --diff --show-progress=none --using-cache=no --allow-unsupported-php-version=yes",
+    "check": [
+      "@cs",
+      "@stan",
+      "@test"
+    ]
+  },
+  "require-dev": {
+    "phpunit/phpunit": "^11.5",
+    "phpstan/phpstan": "^2.1",
+    "friendsofphp/php-cs-fixer": "^3.75"
   }
 }

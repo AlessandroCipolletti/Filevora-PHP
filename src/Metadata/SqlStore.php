@@ -11,7 +11,7 @@ final class SqlStore implements Store
 {
     private bool $migrated = false;
 
-    private function __construct(private \PDO $pdo, private string $dialect, private bool $autoMigrate)
+    private function __construct(private \PDO $pdo, private string $dialect)
     {
     }
 
@@ -25,7 +25,7 @@ final class SqlStore implements Store
                 throw \Filevora\fail('INVALID_CONFIG', ['message' => 'Stored mode needs FILEVORA_DATABASE_URL.']);
             }
             $dir = dirname($path);
-            if ($dir !== '' && $dir !== '.' && !is_dir($dir)) {
+            if ($dir !== '.' && !is_dir($dir)) {
                 mkdir($dir, 0700, true);
             }
             $pdo = new \PDO('sqlite:' . $path, null, null, [
@@ -35,7 +35,7 @@ final class SqlStore implements Store
             $pdo->exec('PRAGMA journal_mode = WAL');
             $pdo->exec('PRAGMA busy_timeout = 5000');
             $pdo->exec('PRAGMA foreign_keys = ON');
-            $store = new self($pdo, 'sqlite', (bool) $metadata['autoMigrate']);
+            $store = new self($pdo, 'sqlite');
         } else {
             $parsed = self::parseUrl((string) ($metadata['url'] ?? ''));
             if ($driver === 'postgres') {
@@ -50,14 +50,14 @@ final class SqlStore implements Store
                 }
                 $pdo->exec('CREATE SCHEMA IF NOT EXISTS "' . $schema . '"');
                 $pdo->exec('SET search_path TO "' . $schema . '"');
-                $store = new self($pdo, 'postgres', (bool) $metadata['autoMigrate']);
+                $store = new self($pdo, 'postgres');
             } else {
                 $dsn = 'mysql:host=' . $parsed['host'] . ';port=' . $parsed['port'] . ';dbname=' . $parsed['db'] . ';charset=utf8mb4';
                 $pdo = new \PDO($dsn, $parsed['user'], $parsed['pass'], [
                     \PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION,
                     \PDO::ATTR_DEFAULT_FETCH_MODE => \PDO::FETCH_ASSOC,
                 ]);
-                $store = new self($pdo, 'mysql', (bool) $metadata['autoMigrate']);
+                $store = new self($pdo, 'mysql');
             }
         }
         if ($metadata['autoMigrate'] ?? true) {
@@ -286,6 +286,13 @@ final class SqlStore implements Store
         $row = $this->one('SELECT * FROM filevora_assets WHERE session_id = ?', [$sessionId]);
 
         return $row ? $this->sessionFromAsset($row) : null;
+    }
+
+    public function sessionForFile(string $fileId): ?array
+    {
+        $row = $this->one('SELECT * FROM filevora_assets WHERE id = ?', [$fileId]);
+
+        return $row && !empty($row['session_id']) ? $this->sessionFromAsset($row) : null;
     }
 
     public function sessionByIdempotency(string $tenantId, string $key): ?array

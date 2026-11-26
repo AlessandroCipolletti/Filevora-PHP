@@ -5,8 +5,15 @@ declare(strict_types=1);
 namespace Filevora\Safety;
 
 use Filevora\Storage\Storage;
+use Psr\Http\Message\StreamInterface;
 
-/** Optional ClamAV INSTREAM scan. No scanner means the file is accepted. */
+/**
+ * Optional malware scan. No scanner means the file is accepted.
+ *
+ * The scanner reads the object as a PHP stream, in chunks, so large files are not
+ * loaded into memory. A custom scanner object receives a PSR-7 stream and returns
+ * "clean" or "infected". Any other result or exception becomes MALWARE_SCAN_FAILED.
+ */
 final class Scanner
 {
     /** @param array<string, mixed> $config */
@@ -16,21 +23,25 @@ final class Scanner
         if ($scanner === null) {
             return null;
         }
-        $path = $storage->localPath($key);
-        $bytes = $path && is_file($path) ? (string) file_get_contents($path) : $storage->getObject($key);
         try {
-            if (is_object($scanner) && method_exists($scanner, 'scan')) {
-                $result = $scanner->scan($bytes);
-            } elseif (is_array($scanner) && ($scanner['driver'] ?? '') === 'clamav') {
-                $result = self::clam((string) $scanner['host'], (int) $scanner['port'], $bytes);
-            } else {
-                return null;
+            $stream = $storage->openRead($key);
+            try {
+                if (is_object($scanner) && method_exists($scanner, 'scan')) {
+                    $result = (string) $scanner->scan($stream);
+                } elseif (is_array($scanner) && ($scanner['driver'] ?? '') === 'clamav') {
+                    $result = self::clam((string) $scanner['host'], (int) $scanner['port'], $stream);
+                } else {
+                    return null;
+                }
+            } finally {
+                $stream->close();
             }
         } catch (\Throwable) {
             return 'MALWARE_SCAN_FAILED';
         }
         if ($result === 'infected') {
-            if ($path && is_file($path)) {
+            $path = $storage->localPath($key);
+            if ($path !== null && is_file($path)) {
                 $quarantine = dirname($path, 2) . '/.filevora/quarantine';
                 if (!is_dir($quarantine)) {
                     mkdir($quarantine, 0700, true);
@@ -46,18 +57,18 @@ final class Scanner
         return null;
     }
 
-    private static function clam(string $host, int $port, string $bytes): string
+    private static function clam(string $host, int $port, StreamInterface $stream): string
     {
         $socket = @fsockopen($host, $port, $errno, $err, 0.8);
         if ($socket === false) {
             throw new \RuntimeException('clamav unreachable');
         }
         fwrite($socket, "zINSTREAM\0");
-        $offset = 0;
-        $length = strlen($bytes);
-        while ($offset < $length) {
-            $chunk = substr($bytes, $offset, 8192);
-            $offset += strlen($chunk);
+        while (!$stream->eof()) {
+            $chunk = $stream->read(8192);
+            if ($chunk === '') {
+                break;
+            }
             fwrite($socket, pack('N', strlen($chunk)) . $chunk);
         }
         fwrite($socket, pack('N', 0));

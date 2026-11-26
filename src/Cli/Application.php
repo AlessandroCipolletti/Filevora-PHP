@@ -9,6 +9,7 @@ use Filevora\Errors\Catalog;
 use Filevora\Errors\FileSdkError;
 use Filevora\Http\Handler;
 use Filevora\Support;
+use Filevora\Worker\Worker;
 
 final class Application
 {
@@ -58,7 +59,7 @@ filevora
   cleanup [--dry-run] [--json] [--tenant id]
   init [--framework plain|laravel|symfony] [--mode lite|stored] [--dry-run] [--json]
   init --profile local-s3
-  worker
+  worker [--once] [--max-jobs=N] [--max-idle-ms=M] [--config=path]
   --help
   --version
 
@@ -182,7 +183,7 @@ TXT;
         }
         $target = rtrim($dir, '/') . ($profile === 'local-s3' ? '/docker-compose.yml' : '/filevora.php');
         if (is_file($target) && !$force && !$dry) {
-            fwrite(STDERR, "INIT_EXISTS " . $target . "\n");
+            fwrite(STDERR, 'INIT_EXISTS ' . $target . "\n");
 
             return 1;
         }
@@ -201,7 +202,7 @@ services:
 YML;
         } else {
             $env = $mode === 'stored'
-                ? "FILEVORA_DATABASE_URL=" . ($database !== '' ? $database : 'sqlite://./.files/filevora.sqlite')
+                ? 'FILEVORA_DATABASE_URL=' . ($database !== '' ? $database : 'sqlite://./.files/filevora.sqlite')
                 : '# Omit FILEVORA_DATABASE_URL for lite mode';
             $body = <<<PHP
 <?php
@@ -217,9 +218,9 @@ use function Filevora\Http\createFilesHandler;
     'basePath' => '/api/files',
     'health' => true,
     'authenticate' => static function (\$request) {
-        \$id = \$request->header('x-user');
-        \$tenantId = \$request->header('x-tenant');
-        if (!\$id || !\$tenantId) {
+        \$id = \$request->getHeaderLine('x-user');
+        \$tenantId = \$request->getHeaderLine('x-tenant');
+        if (\$id === '' || \$tenantId === '') {
             return null;
         }
         return ['id' => \$id, 'tenantId' => \$tenantId];
@@ -227,7 +228,7 @@ use function Filevora\Http\createFilesHandler;
     'authorize' => static fn () => true,
     'policy' => static fn () => [],
 ]);
-\$handler->serve(\\Filevora\\Http\\Request::fromGlobals());
+\$handler->serveGlobals();
 
 PHP;
             $envFile = rtrim($dir, '/') . '/filevora.env.example';
@@ -255,29 +256,73 @@ PHP;
     private static function worker(array $args): int
     {
         if (in_array('--help', $args, true)) {
-            fwrite(STDOUT, "filevora worker\n");
+            fwrite(STDOUT, "filevora worker [--once] [--max-jobs=N] [--max-idle-ms=M] [--config=path]\n  --once          drain the ready jobs, then exit\n  --max-jobs      exit after N jobs\n  --max-idle-ms   exit after M ms with an empty queue\n  --config        load JSON options written for an embedded worker\n  SIGTERM and SIGINT stop after the current job finishes.\n");
 
             return 0;
         }
-        $files = \Filevora\createFiles();
-        $queue = $files->queue();
-        $pipeline = $files->pipeline();
-        fwrite(STDOUT, "filevora worker listening\n");
-        while (true) {
-            $job = $queue->reserve();
-            if ($job === null) {
-                usleep(200_000);
-                continue;
-            }
-            try {
-                $result = $pipeline->run($job);
-                $queue->ack($job, $result);
-            } catch (FileSdkError $error) {
-                $queue->fail($job, $error->code . ': ' . $error->getMessage(), $error->retryable);
-            } catch (\Throwable $error) {
-                $queue->fail($job, $error->getMessage(), false);
+        $once = in_array('--once', $args, true);
+        $detach = in_array('--detach', $args, true);
+        $maxJobs = null;
+        $maxIdleMs = null;
+        $configPath = getenv('FILEVORA_CONFIG_PATH') ?: null;
+        foreach ($args as $arg) {
+            if (str_starts_with($arg, '--max-jobs=')) {
+                $maxJobs = (int) substr($arg, strlen('--max-jobs='));
+                if ($maxJobs < 1) {
+                    fwrite(STDERR, "--max-jobs must be a positive integer.\n");
+
+                    return 2;
+                }
+            } elseif (str_starts_with($arg, '--max-idle-ms=')) {
+                $maxIdleMs = (int) substr($arg, strlen('--max-idle-ms='));
+                if ($maxIdleMs < 1) {
+                    fwrite(STDERR, "--max-idle-ms must be a positive integer.\n");
+
+                    return 2;
+                }
+            } elseif (str_starts_with($arg, '--config=')) {
+                $configPath = substr($arg, strlen('--config='));
             }
         }
+        $options = [];
+        $hasExplicitConfig = false;
+        if (is_string($configPath) && $configPath !== '' && is_file($configPath)) {
+            $decoded = json_decode((string) file_get_contents($configPath), true);
+            if (is_array($decoded)) {
+                $options = $decoded;
+                $hasExplicitConfig = true;
+            }
+        }
+        $workerEnv = $hasExplicitConfig ? [] : null;
+        if ($detach && function_exists('pcntl_fork')) {
+            $pid = pcntl_fork();
+            if ($pid === -1) {
+                return 1;
+            }
+            if ($pid > 0) {
+                fwrite(STDOUT, (string) $pid . "\n");
+                fflush(STDOUT);
+
+                return 0;
+            }
+            if (function_exists('posix_setsid')) {
+                @posix_setsid();
+            }
+            $nullStream = fopen('php://temp', 'wb');
+            $logger = new StreamLogger($nullStream ?: STDERR);
+            $files = \Filevora\createFiles($options, $workerEnv, $logger);
+            (new Worker($files, $logger))->run($maxJobs, $once, 200, $maxIdleMs);
+
+            return 0;
+        }
+        $logger = new StreamLogger(STDERR);
+        $files = \Filevora\createFiles($options, $workerEnv, $logger);
+        $logger->info('worker.started', ['once' => $once, 'maxJobs' => $maxJobs, 'maxIdleMs' => $maxIdleMs]);
+        $stats = (new Worker($files, $logger))->run($maxJobs, $once, 200, $maxIdleMs);
+        $logger->info('worker.stopped', $stats);
+        fwrite(STDOUT, Support::json($stats) . "\n");
+
+        return 0;
     }
 
     private static function mcp(): int

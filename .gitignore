@@ -3,3 +3,5 @@
 /.files/
 /composer.lock
 .phpunit.result.cache
+/.phpstan/
+/.php-cs-fixer.cache

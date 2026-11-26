@@ -1,19 +1,20 @@
 # Install
 
-Package name: `filevora/filevora`. PHP `>= 8.2`. No Filevora account.
+Package name: `filevora/filevora`. PHP `>= 8.2`. Composer is required. No Filevora account.
 
 ```bash
 composer require filevora/filevora
 ```
 
-From this checkout, without Composer:
+From this checkout:
 
 ```bash
+composer install
 php bin/filevora --version
-php tests/run.php
+composer test
 ```
 
-`bin/filevora` loads `vendor/autoload.php` when it exists, otherwise [src/autoload.php](../../src/autoload.php).
+`bin/filevora` loads `vendor/autoload.php`. [src/autoload.php](../../src/autoload.php) does the same for code that requires it directly. Without `vendor/`, it throws a `RuntimeException` that says to run `composer install`.
 
 ## Imports
 
@@ -28,14 +29,7 @@ use function Filevora\Http\createFilesHandler;
 use function Filevora\Client\createUploadClient;
 ```
 
-Test helpers are not in the Composer `files` list. Require the file:
-
-```php
-require 'vendor/filevora/filevora/src/Testing/TestFiles.php';
-
-use function Filevora\Testing\createTestFiles;
-use function Filevora\Testing\uploadBytes;
-```
+Test helpers (`Filevora\Testing\*`) are loaded only in development. See [testing.md](testing.md).
 
 ## First server
 
@@ -55,7 +49,12 @@ $files->writePart($session['id'], 1, $bytes, $ctx);
 $file = $files->completeUpload($session['id'], [], $ctx);
 ```
 
-`completeUpload` means the original is stored and sniffed. Derivatives run in the worker unless `env` is `test` and `processing.mode` is `sync`.
+`createFiles($options = [], $env = null, $logger = null, $http = null)`:
+
+- `$logger` is any PSR-3 `LoggerInterface`. The default is `NullLogger`. `Filevora\Cli\StreamLogger` writes JSON lines to a stream.
+- `$http` is any PSR-18 `ClientInterface`. It is used for Gemini, webhooks, and remote URL import. The default is a cURL client with timeouts.
+
+`completeUpload` means the original is stored and sniffed. Derivatives run in the worker unless `env` is `test` and `processing.mode` is `sync`. A production host runs `php bin/filevora worker` as a separate process.
 
 Store `id` from the completed file. That is the asset id (`file_…`). The session id (`upl_…`) is only for the upload.
 
@@ -69,4 +68,8 @@ Stored mode starts when `FILEVORA_DATABASE_URL` or `metadata.url` is set: `postg
 
 ## Binaries this package does not install
 
-Image derivatives use Imagick when `Imagick` exists, otherwise GD with WebP (`imagewebp`). Video and audio need `ffmpeg` and `ffprobe` on `PATH` (or `FILES_FFMPEG_PATH` / `FILES_FFPROBE_PATH`). PDF page images need `pdftoppm`. PDF merge, split, and page removal need `qpdf` or Ghostscript. Office conversion needs `soffice`. S3, remote import, Gemini, and webhooks need `ext-curl`.
+Image derivatives use Imagick when `Imagick` exists, otherwise GD with WebP (`imagewebp`). Video and audio need `ffmpeg` and `ffprobe` on `PATH` (or `FILES_FFMPEG_PATH` / `FILES_FFPROBE_PATH`). PDF page images need `pdftoppm`. PDF merge, split, and page removal need `qpdf` or Ghostscript. Office conversion needs `soffice`.
+
+Extensions: `ext-curl` for S3, remote import, Gemini, and webhooks. `ext-pdo` with `pdo_sqlite`, `pdo_pgsql`, or `pdo_mysql` for stored mode. `ext-zip` for XLSX. `ext-zlib` for PNG metadata. `ext-gd` or `ext-imagick` for images.
+
+Redis needs no extension: the worker speaks RESP itself.
