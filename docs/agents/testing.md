@@ -8,7 +8,7 @@ composer test        # PHPUnit
 composer check       # php-cs-fixer dry run, PHPStan level 5, and PHPUnit
 ```
 
-The suite does not boot Redis, S3, Postgres, MySQL, or a network. Media encoding tests include a portable `proc_open` stub test that runs everywhere plus a real `ffmpeg`/`ffprobe` video & audio preset suite that runs whenever `ffmpeg` and `ffprobe` are on `PATH`. A change to upload, delivery, HTTP, presets, config, storage, worker, or webhooks is not done until `composer check` exits 0.
+The suite needs no network and no cloud account. Two kinds of test start local services when they can: Redis tests start `redis-server` when it is on `PATH`, and S3 tests start a path-style emulator (`tests/Support/s3-emulator-router.php`) with `php -S`. The PostgreSQL and MySQL stored-mode tests run only when `FILEVORA_TEST_POSTGRES_URL` or `FILEVORA_TEST_MYSQL_URL` is set, and skip otherwise. CI sets all of these. Media encoding tests include a portable `proc_open` stub test that runs everywhere plus a real `ffmpeg`/`ffprobe` video & audio preset suite that runs whenever `ffmpeg` and `ffprobe` are on `PATH`. A change to upload, delivery, HTTP, presets, config, storage, worker, or webhooks is not done until `composer check` exits 0.
 
 ## Layout
 
@@ -24,6 +24,11 @@ The suite does not boot Redis, S3, Postgres, MySQL, or a network. Media encoding
 | `tests/Feature/ProgressSseAndAsyncWorkerTest.php` | Detached auto-spawned background worker, cross-process `LiteStore` sync, live SSE `text/event-stream` progress & ETA, and `Accept: application/json` negotiation |
 | `tests/Feature/FfmpegEncodingTest.php` | Live FFmpeg `-progress pipe:1` streaming via portable stub binary + real `ffmpeg`/`ffprobe` multi-version video (`thumbnail`, `optimized`, `hd`) and audio (`waveform`, `waveform-json`) encoding |
 | `tests/Feature/WebhookTest.php` | Signed delivery, retryable 5xx, rejected 4xx, transport failure, with a fake PSR-18 client |
+| `tests/Unit/ExplainAndWebhookSignatureTest.php` | `explainError` (code never changes, failing explainer ignored) and `verifyWebhookSignature` (tampering, wrong secret, stale timestamp) |
+| `tests/Feature/S3StorageTest.php` | `S3Storage` over the emulator: put, get, HEAD, ranges, `openRead`/`openRange`, a 3 MiB file checksum, list, delete, multipart with presigned part URLs, presigned PUT |
+| `tests/Feature/RedisQueueTest.php` | RESP queue against a real `redis-server`: push, reserve (no double claim), ack, shared progress, and a worker draining an upload |
+| `tests/Feature/SqlStoreServerTest.php` | Stored mode on PostgreSQL (fresh schema per test) and MySQL, from `FILEVORA_TEST_POSTGRES_URL` / `FILEVORA_TEST_MYSQL_URL`. Skipped when the URL is unset |
+| `tests/Support/` | `S3EmulatorServer`, `RedisServer`, and the S3 emulator router. Test-only |
 | `tests/Feature/CliTest.php` | `bin/filevora` version, help, capabilities, config validate, doctor |
 | [phpunit.xml.dist](../../phpunit.xml.dist) | Suites and bootstrap |
 
@@ -71,8 +76,8 @@ There is no progress assertion helper. Call `processingSnapshot` or `get` and re
 ## What is not tested
 
 - Gemini descriptions and semantic search: they need a Gemini key and a network. The code is `implemented`, not `tested`.
-- S3 and presigned URLs: no S3 server runs in the suite. The code is `implemented`.
-- Redis queue: the Redis path is `implemented`. Only the filesystem queue has a test.
+- Real AWS S3, Cloudflare R2, and MinIO: the S3 tests use the local emulator, which does not check SigV4 signatures. The emulator covers the request shapes the code sends. It does not prove compatibility with a real provider.
+- PostgreSQL and MySQL stored mode: the tests exist but are skipped locally unless a URL is set. `stored-postgres` and `stored-mysql` stay `implemented` until CI runs them green.
 - LibreOffice (`soffice`), Poppler (`pdftoppm`), and `qpdf`: not required in the test suite (`office-pdf`, `pdf-pages`, and PDF merge/split are `implemented`). Video and audio FFmpeg presets are `tested` (`FfmpegEncodingTest`).
 - ClamAV: `implemented` only.
 

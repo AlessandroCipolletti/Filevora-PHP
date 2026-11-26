@@ -90,6 +90,11 @@ Sync mode (`env: test`) runs the job before `transform` returns. The return valu
 
 `doctor()` and `migrate()` do not take `$ctx`.
 
+Two helpers are plain functions, not methods:
+
+- `Filevora\explainError(FileSdkError $error, ?Explainer $explainer = null): array` returns the redacted error body with the original `code`. An optional `Filevora\Diagnostics\Explainer` (one `explain(array $report): ?array` method) may add a `suggestion`. It cannot change the code. A failing explainer is ignored.
+- `Filevora\verifyWebhookSignature(array $input): bool` checks a received webhook. See [webhooks.md](webhooks.md).
+
 ## PHP HTTP client (`Filevora\Client\UploadClient`)
 
 `Filevora\Client\createUploadClient(['endpoint' => 'https://app.example/api/files', 'headers' => [...]])` returns `UploadClient`:

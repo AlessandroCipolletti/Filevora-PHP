@@ -40,7 +40,6 @@ final class CurlClient implements ClientInterface
         }
         $sink = fopen('php://temp', 'w+b');
         if ($sink === false) {
-            curl_close($ch);
             throw new TransportException($request, 'Could not open a response buffer.');
         }
         $responseHeaders = [];
@@ -70,7 +69,6 @@ final class CurlClient implements ClientInterface
         $ok = curl_exec($ch);
         $error = curl_error($ch);
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        curl_close($ch);
         if ($ok === false) {
             fclose($sink);
 

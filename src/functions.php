@@ -43,6 +43,35 @@ namespace Filevora {
         return Support::redactValue($config);
     }
 
+    /**
+     * Error body for logs or HTTP, with an optional AI suggestion. The code never changes.
+     *
+     * @return array<string, mixed>
+     */
+    function explainError(FileSdkError $error, ?\Filevora\Diagnostics\Explainer $explainer = null): array
+    {
+        return \Filevora\Diagnostics\Explain::error($error, $explainer);
+    }
+
+    /**
+     * Verifies a received webhook. Pass the raw request body. Keys: secret, body,
+     * timestamp (X-Filevora-Timestamp), signature (X-Filevora-Signature), and optional
+     * toleranceSeconds (default 300) and nowSeconds.
+     *
+     * @param array{secret?: string, body?: string, timestamp?: string|int|null, signature?: string|null, toleranceSeconds?: int, nowSeconds?: int} $input
+     */
+    function verifyWebhookSignature(array $input): bool
+    {
+        return \Filevora\Security\Tokens::verifyWebhook(
+            (string) ($input['secret'] ?? ''),
+            (string) ($input['body'] ?? ''),
+            isset($input['timestamp']) ? (string) $input['timestamp'] : null,
+            isset($input['signature']) ? (string) $input['signature'] : null,
+            (int) ($input['toleranceSeconds'] ?? 300),
+            isset($input['nowSeconds']) ? (int) $input['nowSeconds'] : null,
+        );
+    }
+
 }
 
 namespace Filevora\Http {

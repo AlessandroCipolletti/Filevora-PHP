@@ -12,7 +12,7 @@ Headers:
 - `x-filevora-timestamp` (unix seconds)
 - `x-filevora-signature` (`sha256=` plus hex HMAC-SHA256 of `{timestamp}.{rawBody}`)
 
-Verify with `Filevora\Security\Tokens::verifyWebhook($secret, $rawBody, $timestamp, $signature, $toleranceSeconds = 300)`. It returns false when the timestamp is missing, non-numeric, outside the tolerance, or the HMAC differs. Compare using the raw body, not a re-encoded array.
+Verify with the library function `Filevora\verifyWebhookSignature(['secret' => ..., 'body' => $rawBody, 'timestamp' => $timestampHeader, 'signature' => $signatureHeader, 'toleranceSeconds' => 300])`. Optional `nowSeconds` pins the clock for tests. It delegates to `Filevora\Security\Tokens::verifyWebhook`. It returns false when the secret is empty, the timestamp is missing or non-numeric, the timestamp is outside the tolerance, or the HMAC differs. Pass the raw body, not a re-encoded array.
 
 ## Target checks
 

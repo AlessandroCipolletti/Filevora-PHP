@@ -101,12 +101,12 @@ final class Tokens
     /**
      * Verify a received webhook. The signed text is "{timestamp}.{rawBody}".
      */
-    public static function verifyWebhook(string $secret, string $body, ?string $timestamp, ?string $signature, int $toleranceSeconds = 300): bool
+    public static function verifyWebhook(string $secret, string $body, ?string $timestamp, ?string $signature, int $toleranceSeconds = 300, ?int $nowSeconds = null): bool
     {
-        if ($timestamp === null || $signature === null || !preg_match('/^\d+$/', $timestamp)) {
+        if ($secret === '' || $timestamp === null || $signature === null || !preg_match('/^\d+$/', $timestamp)) {
             return false;
         }
-        $now = time();
+        $now = $nowSeconds ?? time();
         if (abs($now - (int) $timestamp) > $toleranceSeconds) {
             return false;
         }

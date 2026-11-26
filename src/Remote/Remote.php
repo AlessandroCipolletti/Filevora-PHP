@@ -119,7 +119,6 @@ final class Remote
             $ok = curl_exec($ch);
             $errno = curl_errno($ch);
             $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-            curl_close($ch);
             fclose($fh);
             if ($tooLarge) {
                 @unlink($dest);

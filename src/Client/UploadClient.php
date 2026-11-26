@@ -116,7 +116,6 @@ final class UploadClient
         $ok = curl_exec($ch);
         $errno = curl_errno($ch);
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        curl_close($ch);
         if (!$done && ($ok === false && $errno !== CURLE_WRITE_ERROR || $status >= 400)) {
             throw new \RuntimeException('Filevora SSE HTTP ' . $status . ' /files/' . $fileId . '/progress');
         }
@@ -156,7 +155,6 @@ final class UploadClient
         curl_setopt_array($ch, $opts);
         $raw = curl_exec($ch);
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        curl_close($ch);
         if ($raw === false || $status >= 400) {
             throw new \RuntimeException('Filevora HTTP ' . $status . ' ' . $path);
         }

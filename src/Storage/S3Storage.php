@@ -381,7 +381,6 @@ final class S3Storage implements Storage
         if ($uploadPath !== null) {
             $input = @fopen($uploadPath, 'rb');
             if ($input === false) {
-                curl_close($ch);
                 fclose($sink);
                 throw \Filevora\fail('STORAGE_UNAVAILABLE');
             }
@@ -395,7 +394,6 @@ final class S3Storage implements Storage
         $ok = curl_exec($ch);
         $err = curl_error($ch);
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        curl_close($ch);
         if (is_resource($input)) {
             fclose($input);
         }
