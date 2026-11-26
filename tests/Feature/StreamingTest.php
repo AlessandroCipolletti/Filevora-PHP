@@ -5,9 +5,6 @@ declare(strict_types=1);
 namespace Filevora\Tests\Feature;
 
 use Filevora\Storage\Streams;
-
-use function Filevora\Testing\createTestFiles;
-
 use Filevora\Tests\TestCase;
 use GuzzleHttp\Psr7\Utils;
 use PHPUnit\Framework\Attributes\Group;
@@ -17,7 +14,7 @@ final class StreamingTest extends TestCase
     #[Group('cap:filesystem-storage')]
     public function testOpenRangeReturnsExactlyTheRequestedBytes(): void
     {
-        $storage = createTestFiles()->storage();
+        $storage = $this->newFiles([], false)->storage();
         $bytes = random_bytes(300_000);
         $storage->putObject('objects/range.bin', $bytes, 'application/octet-stream');
 
@@ -30,7 +27,7 @@ final class StreamingTest extends TestCase
     #[Group('cap:filesystem-storage')]
     public function testStreamedWriteAndReadRoundTripLargeObject(): void
     {
-        $storage = createTestFiles()->storage();
+        $storage = $this->newFiles([], false)->storage();
         $bytes = random_bytes(3 * 1024 * 1024 + 17);
 
         $storage->putObjectStream('objects/large.bin', Utils::streamFor($bytes), 'application/octet-stream');

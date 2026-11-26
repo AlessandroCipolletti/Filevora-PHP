@@ -10,7 +10,6 @@ use Filevora\Http\Handler;
 use Filevora\Server\FileService;
 use Filevora\Support;
 
-use function Filevora\Testing\createTestFiles;
 use function Filevora\Testing\samplePng;
 
 use Filevora\Tests\TestCase;
@@ -28,7 +27,7 @@ final class HttpHandlerTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->files = createTestFiles();
+        $this->files = $this->newFiles();
         $this->handler = createFilesHandler([
             'files' => $this->files,
             'basePath' => '/api/files',

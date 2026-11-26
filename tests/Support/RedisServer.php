@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Filevora\Tests\Support;
 
 /**
- * Starts a throwaway redis-server on a free localhost port. Returns null when no
- * redis-server binary is on PATH, so the caller can skip the test.
+ * Gives a test a Redis server. With the full profile it uses the shared server from
+ * FILEVORA_TEST_REDIS_URL (Docker Compose) after flushing it. Otherwise it starts a throwaway
+ * redis-server on a free localhost port, and returns null when no binary is on PATH so the
+ * caller can skip the test.
  */
 final class RedisServer
 {
@@ -19,6 +21,12 @@ final class RedisServer
 
     public static function startOrNull(string $dir): ?self
     {
+        $external = TestStack::isFull() ? TestStack::redisUrl() : '';
+        if ($external !== '') {
+            self::flush($external);
+
+            return new self($external);
+        }
         $binary = self::findBinary();
         if ($binary === null) {
             return null;
@@ -59,6 +67,22 @@ final class RedisServer
         $server->stop();
 
         return null;
+    }
+
+    /** Sends FLUSHALL to a running server. */
+    public static function flush(string $url): void
+    {
+        $parts = parse_url($url);
+        if ($parts === false || empty($parts['host'])) {
+            return;
+        }
+        $socket = @fsockopen((string) $parts['host'], (int) ($parts['port'] ?? 6379), $errno, $err, 2.0);
+        if ($socket === false) {
+            throw new \RuntimeException('Redis is not reachable at ' . $url);
+        }
+        fwrite($socket, "*1\r\n\$8\r\nFLUSHALL\r\n");
+        fgets($socket);
+        fclose($socket);
     }
 
     public function stop(): void

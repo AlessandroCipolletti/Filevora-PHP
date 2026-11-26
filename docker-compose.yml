@@ -1,0 +1,72 @@
+# Test stack. Nothing here is published to the host: the services talk to each other on the
+# Compose network, so no local PHP extension, database, Redis, or ffmpeg is needed on the Mac.
+#
+#   docker compose run --rm --build tests                 # composer test, full profile
+#   docker compose run --rm tests composer check          # cs + stan + test
+#   docker compose down -v                                 # stop the services and drop their data
+name: filevora-php
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: filevora
+      POSTGRES_PASSWORD: filevora
+      POSTGRES_DB: filevora_test
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U filevora -d filevora_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: filevora
+      MYSQL_DATABASE: filevora_test
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -pfilevora"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+  tests:
+    build:
+      context: docker
+      args:
+        PHP_VERSION: ${PHP_VERSION:-8.4}
+    working_dir: /app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+    environment:
+      # "full" runs every test in stored mode on PostgreSQL with the Redis queue.
+      FILEVORA_TEST_PROFILE: full
+      FILEVORA_TEST_POSTGRES_URL: postgres://filevora:filevora@postgres:5432/filevora_test
+      FILEVORA_TEST_MYSQL_URL: mysql://root:filevora@mysql:3306/filevora_test
+      FILEVORA_TEST_REDIS_URL: redis://redis:6379
+    volumes:
+      - .:/app
+      - vendor:/app/vendor
+      - composer-cache:/composer/cache
+
+volumes:
+  vendor:
+  composer-cache:

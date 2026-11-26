@@ -24,13 +24,7 @@ final class ProgressSseAndAsyncWorkerTest extends TestCase
     #[Group('cap:worker-filesystem-queue')]
     public function testAutoSpawnedBackgroundWorkerUpdatesApiProcessOverSse(): void
     {
-        $dir = $this->tempDir('fv-async');
-        $options = [
-            'env' => 'test',
-            'storage' => ['driver' => 'filesystem', 'root' => $dir . '/objects'],
-            'processing' => ['mode' => 'worker', 'spawn' => 'on-demand'],
-            'signingSecret' => 'filevora-test-signing-secret',
-        ];
+        $options = $this->testOptions(['processing' => ['mode' => 'worker', 'spawn' => 'on-demand']]);
         $apiFiles = createFiles($options, ['FILES_ENV' => 'test']);
         $handler = $this->makeHandler($apiFiles);
 
@@ -57,12 +51,13 @@ final class ProgressSseAndAsyncWorkerTest extends TestCase
             $this->assertArrayHasKey('thumbnail', $last['versions'] ?? []);
             $this->assertArrayHasKey('_original', $last['versions'] ?? []);
 
-            // Verify LiteStore in the API process refreshed across processes via .filevora/generation.
+            // The API process sees the worker's writes: LiteStore reloads via .filevora/generation,
+            // and the stored profile reads the same PostgreSQL schema.
             $reloaded = $apiFiles->get($uploaded['id'], $this->ctx);
             $this->assertSame('ready', $reloaded['processingState']);
             $this->assertContains('thumbnail', array_column($reloaded['variants'], 'name'));
         } finally {
-            $this->stopSpawnedWorker($dir . '/objects/.filevora/worker-lease.json');
+            $this->stopSpawnedWorker($options['storage']['root'] . '/.filevora/worker-lease.json');
         }
     }
 
@@ -70,12 +65,7 @@ final class ProgressSseAndAsyncWorkerTest extends TestCase
     public function testSseStreamsLivePercentageAndEtaFromSeparateWorkerProcess(): void
     {
         $dir = $this->tempDir('fv-sse');
-        $options = [
-            'env' => 'test',
-            'storage' => ['driver' => 'filesystem', 'root' => $dir . '/objects'],
-            'processing' => ['mode' => 'worker', 'spawn' => 'never'],
-            'signingSecret' => 'filevora-test-signing-secret',
-        ];
+        $options = $this->testOptions(['processing' => ['mode' => 'worker', 'spawn' => 'never']]);
         $apiFiles = createFiles($options, ['FILES_ENV' => 'test']);
         $handler = $this->makeHandler($apiFiles);
 
@@ -135,13 +125,10 @@ final class ProgressSseAndAsyncWorkerTest extends TestCase
     #[Group('cap:sse-progress')]
     public function testProgressNegotiatesJsonSnapshotAndReportsUploadPercentage(): void
     {
-        $files = createFiles([
-            'env' => 'test',
-            'storage' => ['driver' => 'filesystem', 'root' => $this->tempDir('fv-prog') . '/objects'],
+        $files = $this->newFiles([
             'processing' => ['mode' => 'worker', 'spawn' => 'never'],
             'upload' => ['chunkBytes' => 65536],
-            'signingSecret' => 'filevora-test-signing-secret',
-        ], ['FILES_ENV' => 'test']);
+        ]);
         $handler = $this->makeHandler($files);
 
         $payload = str_repeat('x', 131072);

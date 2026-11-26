@@ -6,7 +6,6 @@ namespace Filevora\Tests\Feature;
 
 use Filevora\Server\FileService;
 
-use function Filevora\Testing\createTestFiles;
 use function Filevora\Testing\samplePdf;
 use function Filevora\Testing\samplePng;
 use function Filevora\Testing\uploadBytes;
@@ -21,7 +20,7 @@ final class UploadLifecycleTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
-        $this->files = createTestFiles();
+        $this->files = $this->newFiles();
     }
 
     #[Group('cap:resumable-upload')]
@@ -121,7 +120,7 @@ final class UploadLifecycleTest extends TestCase
     #[Group('cap:multipart-parts')]
     public function testLargeUploadIsSplitIntoParts(): void
     {
-        $chunked = createTestFiles(['upload' => ['chunkBytes' => 65536]]);
+        $chunked = $this->newFiles(['upload' => ['chunkBytes' => 65536]]);
         $big = samplePng() . random_bytes(70000);
 
         $session = $chunked->createUploadSession([

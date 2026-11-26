@@ -4,13 +4,22 @@ declare(strict_types=1);
 
 namespace Filevora\Tests;
 
+use function Filevora\createFiles;
+
 use Filevora\Errors\FileSdkError;
+use Filevora\Server\FileService;
+use Filevora\Tests\Support\TestStack;
 use PHPUnit\Framework\TestCase as PhpUnitTestCase;
 
 /**
- * Base class for all Filevora tests. Tests use a temporary filesystem root, lite metadata,
- * and processing.mode = sync (allowed because env = test). They never need Redis, S3,
- * a database server, ffmpeg, or the network.
+ * Base class for all Filevora tests. Build instances with newFiles() or testOptions(), which
+ * apply the active profile from tests/Support/TestStack.php:
+ *
+ * - default: lite metadata and the filesystem queue (needs only PHP);
+ * - FILEVORA_TEST_PROFILE=full: stored metadata on PostgreSQL and the Redis queue
+ *   (`docker compose run --rm tests`).
+ *
+ * Objects always live in a temporary filesystem root, and env = test allows processing.mode = sync.
  *
  * A test that asserts a `tested` capability in docs/agents/capabilities.json carries a
  * `#[Group('cap:<name>')]` attribute. CapabilityManifestTest checks that every tested
@@ -23,6 +32,45 @@ abstract class TestCase extends PhpUnitTestCase
 
     /** @var list<string> */
     private array $tempDirs = [];
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        TestStack::resetRedis();
+    }
+
+    /**
+     * Options for a new test instance: temporary filesystem objects, sync processing, the test
+     * signing secret, and the metadata and queue of the active profile. $overrides win.
+     * Pass $useStack = false to force lite metadata and the filesystem queue.
+     *
+     * @param array<string, mixed> $overrides
+     * @return array<string, mixed>
+     */
+    protected function testOptions(array $overrides = [], bool $useStack = true): array
+    {
+        $root = $this->tempDir('filevora-test');
+        $base = [
+            'env' => 'test',
+            'storage' => ['driver' => 'filesystem', 'root' => $root . '/objects'],
+            'processing' => ['mode' => 'sync', 'spawn' => 'never'],
+            'signingSecret' => 'filevora-test-signing-secret',
+        ];
+        if ($useStack) {
+            $stack = array_filter(['metadata' => TestStack::metadata(), 'queue' => TestStack::queue()]);
+            $base = array_replace_recursive($base, $stack);
+        }
+
+        return array_replace_recursive($base, $overrides);
+    }
+
+    /**
+     * @param array<string, mixed> $overrides
+     */
+    protected function newFiles(array $overrides = [], bool $useStack = true): FileService
+    {
+        return createFiles($this->testOptions($overrides, $useStack), ['FILES_ENV' => 'test']);
+    }
 
     /**
      * Asserts that $fn throws a FileSdkError with the given stable code.
@@ -58,6 +106,7 @@ abstract class TestCase extends PhpUnitTestCase
             self::removeTree($dir);
         }
         $this->tempDirs = [];
+        TestStack::dropSchemas();
         parent::tearDown();
     }
 

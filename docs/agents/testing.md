@@ -1,6 +1,21 @@
 # Testing
 
-Run the suite from the package root:
+## Running the suite
+
+Preferred: Docker. Nothing is installed on the host except Docker.
+
+```bash
+composer docker:test     # docker compose run --rm --build tests  (composer test in the container)
+composer docker:check    # cs + stan + tests in the container
+composer docker:down     # docker compose down -v
+```
+
+[docker-compose.yml](../../docker-compose.yml) starts Postgres 16, Redis 7, and MySQL 8 (no published ports, data on tmpfs) plus a `tests` container built from [docker/Dockerfile](../../docker/Dockerfile) (PHP 8.4 CLI with ffmpeg, poppler, qpdf, gd, pcntl, pdo_pgsql, pdo_mysql). Build with another PHP version with `PHP_VERSION=8.2 docker compose build tests`. The container sets `FILEVORA_TEST_PROFILE=full`, so [tests/Support/TestStack.php](../../tests/Support/TestStack.php) makes every `newFiles()` / `testOptions()` instance use:
+
+- stored metadata on PostgreSQL, with a fresh schema per instance (dropped in `tearDown`);
+- the Redis queue (flushed in `setUp`).
+
+Fallback on the host (lite profile, only PHP needed):
 
 ```bash
 composer install
@@ -8,7 +23,7 @@ composer test        # PHPUnit
 composer check       # php-cs-fixer dry run, PHPStan level 5, and PHPUnit
 ```
 
-The suite needs no network and no cloud account. Two kinds of test start local services when they can: Redis tests start `redis-server` when it is on `PATH`, and S3 tests start a path-style emulator (`tests/Support/s3-emulator-router.php`) with `php -S`. The PostgreSQL and MySQL stored-mode tests run only when `FILEVORA_TEST_POSTGRES_URL` or `FILEVORA_TEST_MYSQL_URL` is set, and skip otherwise. CI sets all of these. Media encoding tests include a portable `proc_open` stub test that runs everywhere plus a real `ffmpeg`/`ffprobe` video & audio preset suite that runs whenever `ffmpeg` and `ffprobe` are on `PATH`. A change to upload, delivery, HTTP, presets, config, storage, worker, or webhooks is not done until `composer check` exits 0.
+The lite profile uses lite metadata and the filesystem queue. Redis tests start a local `redis-server` when it is on `PATH`. The PostgreSQL and MySQL tests skip unless `FILEVORA_TEST_POSTGRES_URL` or `FILEVORA_TEST_MYSQL_URL` is set. S3 tests start a path-style emulator (`tests/Support/s3-emulator-router.php`) with `php -S`. Media tests include a portable `proc_open` stub plus real `ffmpeg`/`ffprobe` suites that run when those binaries are on `PATH`. A change to upload, delivery, HTTP, presets, config, storage, worker, or webhooks is not done until `composer check` exits 0, preferably in Docker.
 
 ## Layout
 
@@ -77,10 +92,10 @@ There is no progress assertion helper. Call `processingSnapshot` or `get` and re
 
 - Gemini descriptions and semantic search: they need a Gemini key and a network. The code is `implemented`, not `tested`.
 - Real AWS S3, Cloudflare R2, and MinIO: the S3 tests use the local emulator, which does not check SigV4 signatures. The emulator covers the request shapes the code sends. It does not prove compatibility with a real provider.
-- PostgreSQL and MySQL stored mode: the tests exist but are skipped locally unless a URL is set. `stored-postgres` and `stored-mysql` stay `implemented` until CI runs them green.
+- PostgreSQL and MySQL stored mode are `tested` against real servers in the Docker stack (PostgreSQL 16, MySQL 8). Other server versions are not covered.
 - LibreOffice (`soffice`), Poppler (`pdftoppm`), and `qpdf`: not required in the test suite (`office-pdf`, `pdf-pages`, and PDF merge/split are `implemented`). Video and audio FFmpeg presets are `tested` (`FfmpegEncodingTest`).
 - ClamAV: `implemented` only.
 
 ## Continuous integration
 
-[.github/workflows/ci.yml](../../.github/workflows/ci.yml) runs `composer validate`, `composer cs`, `composer stan`, and `composer test` on PHP 8.2 to 8.5. The workflow file has not been executed from this checkout. Confirm it on a real runner before you say CI passes.
+[.github/workflows/ci.yml](../../.github/workflows/ci.yml) runs `composer validate`, `composer cs`, `composer stan`, and `composer test` on PHP 8.2 to 8.5, with Postgres, MySQL, and Redis services and `FILEVORA_TEST_PROFILE=full`. The workflow file has not been executed from this checkout. Confirm it on a real runner before you say CI passes.

@@ -55,11 +55,17 @@
       "@cs",
       "@stan",
       "@test"
-    ]
+    ],
+    "docker:test": "docker compose run --rm --build tests",
+    "docker:check": "docker compose run --rm --build tests composer check",
+    "docker:down": "docker compose down -v"
   },
   "require-dev": {
     "phpunit/phpunit": "^11.5",
     "phpstan/phpstan": "^2.1",
     "friendsofphp/php-cs-fixer": "^3.75"
+  },
+  "config": {
+    "process-timeout": 0
   }
 }

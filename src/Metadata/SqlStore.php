@@ -78,6 +78,9 @@ final class SqlStore implements Store
         };
         $id = $this->dialect === 'mysql' ? 'VARCHAR(64)' : 'TEXT';
         $tenant = $this->dialect === 'mysql' ? 'VARCHAR(191)' : 'TEXT';
+        // MySQL cannot index TEXT without a key length, so indexed columns are VARCHAR there.
+        $stamp = $this->dialect === 'mysql' ? 'VARCHAR(64)' : 'TEXT';
+        $status = $this->dialect === 'mysql' ? 'VARCHAR(32)' : 'TEXT';
         $def = function (string $sqlDefault) {
             if ($this->dialect === 'mysql' && str_starts_with($sqlDefault, "'")) {
                 return 'DEFAULT (' . $sqlDefault . ')';
@@ -102,8 +105,8 @@ final class SqlStore implements Store
               preset TEXT,
               metadata_json TEXT NOT NULL ' . $def("'{}'") . ',
               pinned INTEGER NOT NULL DEFAULT 0,
-              created_at TEXT NOT NULL ' . $def("''") . ',
-              updated_at TEXT NOT NULL ' . $def("''") . ',
+              created_at ' . $stamp . ' NOT NULL ' . $def("''") . ',
+              updated_at ' . $stamp . ' NOT NULL ' . $def("''") . ',
               deleted_at TEXT,
               grace_until TEXT,
               last_touch_at TEXT,
@@ -126,7 +129,7 @@ final class SqlStore implements Store
               parts_json TEXT,
               description_long TEXT,
               description_short TEXT,
-              description_status TEXT,
+              description_status ' . $status . ',
               description_error TEXT,
               described_at TEXT,
               description_model TEXT,
@@ -147,8 +150,8 @@ final class SqlStore implements Store
               height INTEGER,
               duration_ms INTEGER,
               checksum TEXT NOT NULL,
-              status TEXT NOT NULL,
-              created_at TEXT NOT NULL ' . $def("''") . '
+              status ' . $status . ' NOT NULL,
+              created_at ' . $stamp . ' NOT NULL ' . $def("''") . '
             )',
         );
         $this->pdo->exec(

@@ -16,9 +16,20 @@ jobs:
       matrix:
         php: ['8.2', '8.3', '8.4', '8.5']
     env:
+      FILEVORA_TEST_PROFILE: full
+      FILEVORA_TEST_REDIS_URL: redis://127.0.0.1:6379
       FILEVORA_TEST_POSTGRES_URL: postgres://filevora:filevora@127.0.0.1:5432/filevora_test
       FILEVORA_TEST_MYSQL_URL: mysql://root:filevora@127.0.0.1:3306/filevora_test
     services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
       postgres:
         image: postgres:16
         env:
@@ -47,10 +58,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install redis-server
+      - name: Install media tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y redis-server
+          sudo apt-get install -y ffmpeg poppler-utils qpdf
 
       - uses: shivammathur/setup-php@v2
         with:
@@ -71,5 +82,5 @@ jobs:
       - name: Static analysis (PHPStan level 5)
         run: composer stan
 
-      - name: Tests (PHPUnit, including Redis, S3 emulator, PostgreSQL, and MySQL)
+      - name: Tests (PHPUnit, full profile: stored Postgres, Redis queue, MySQL, S3 emulator)
         run: composer test

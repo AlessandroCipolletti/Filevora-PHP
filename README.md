@@ -222,10 +222,13 @@ php bin/filevora worker [--once] [--max-jobs=N] [--max-idle-ms=M] [--config=path
 ## Tests
 
 ```bash
-composer test
+composer docker:test    # full profile in Docker: stored Postgres, Redis queue, MySQL, ffmpeg. Nothing to install on the host
+composer docker:check   # cs + stan + tests inside the same stack
+composer docker:down    # remove containers and volumes
+composer test           # lite fallback on the host: only PHP needed, DB/Redis tests skip
 ```
 
-The suite is PHPUnit (`tests/Unit`, `tests/Feature`). It uses a temporary directory, lite mode, and synchronous processing. It does not need Redis or S3. See [docs/agents/testing.md](docs/agents/testing.md).
+The suite is PHPUnit (`tests/Unit`, `tests/Feature`). In Docker every test runs against PostgreSQL in stored mode with the Redis queue. On the host it uses a temporary directory, lite mode, and synchronous processing. See [docs/agents/testing.md](docs/agents/testing.md).
 
 ## Differences from the TypeScript package
 

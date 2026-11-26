@@ -27,7 +27,9 @@ php bin/filevora config validate --json
 php bin/filevora capabilities --json
 ```
 
-`composer test` does not need Redis, S3, Postgres, MySQL, or a network. Tests use a temporary directory, lite metadata, and `processing.mode = sync` (plus separate-process worker tests for async queue and SSE). SQLite stored mode uses `pdo_sqlite` in a temporary file. Media encoding tests cover both a portable `proc_open` stub and real `ffmpeg`/`ffprobe` presets when installed on `PATH`.
+**Preferred way to run tests: Docker.** Nothing needs to be installed on the host except Docker. `composer docker:test` (or `docker compose run --rm --build tests`) builds a PHP image with ffmpeg, poppler, and qpdf and starts Postgres, Redis, and MySQL. In that stack (`FILEVORA_TEST_PROFILE=full`) every test runs in the most advanced configuration: stored metadata on PostgreSQL (one schema per test instance) and the Redis queue. `composer docker:check` runs `composer check` inside the stack. `composer docker:down` removes the containers and volumes. Docker commands need access to the Docker socket. A sandboxed agent shell may need to lift its sandbox for them.
+
+`composer test` on the host (no Docker) is the lite fallback. It needs only PHP: temporary directory, lite metadata, filesystem queue, `processing.mode = sync` (plus separate-process worker tests for async queue and SSE). The PostgreSQL, MySQL, and Redis tests skip unless their `FILEVORA_TEST_*` variables are set. Media encoding tests cover both a portable `proc_open` stub and real `ffmpeg`/`ffprobe` presets when installed on `PATH`. Both profiles use no network and no cloud account. Run `composer check` in Docker before you say a change works.
 
 Do not start `php bin/filevora worker` unless the user asked for a long-running worker. It loops until the process is killed. `php bin/filevora worker --once` drains the queue and exits (`--max-jobs=N` and `--max-idle-ms=M` also bound execution).
 

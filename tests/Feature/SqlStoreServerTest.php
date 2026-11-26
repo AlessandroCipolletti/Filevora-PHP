@@ -46,9 +46,31 @@ final class SqlStoreServerTest extends TestCase
             $this->markTestSkipped('Set FILEVORA_TEST_MYSQL_URL to run the MySQL stored-mode test.');
         }
 
+        $this->dropMysqlTables($url);
         $files = $this->storedFiles($url, null);
 
         $this->assertStoredRoundTrip($files);
+    }
+
+    /** MySQL has no per-test schema here, so start from an empty database. */
+    private function dropMysqlTables(string $url): void
+    {
+        $parts = parse_url($url);
+        $this->assertIsArray($parts);
+        $pdo = new \PDO(
+            sprintf(
+                'mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4',
+                $parts['host'] ?? '127.0.0.1',
+                $parts['port'] ?? 3306,
+                ltrim((string) ($parts['path'] ?? ''), '/'),
+            ),
+            isset($parts['user']) ? rawurldecode($parts['user']) : null,
+            isset($parts['pass']) ? rawurldecode($parts['pass']) : null,
+            [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION],
+        );
+        foreach (['filevora_asset_embeddings', 'filevora_asset_tags', 'filevora_asset_versions', 'filevora_assets'] as $table) {
+            $pdo->exec('DROP TABLE IF EXISTS ' . $table);
+        }
     }
 
     private function storedFiles(string $url, ?string $schema): \Filevora\Server\FileService

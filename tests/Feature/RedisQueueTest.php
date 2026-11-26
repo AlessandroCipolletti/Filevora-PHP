@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace Filevora\Tests\Feature;
 
-use function Filevora\createFiles;
-
 use Filevora\Server\FileService;
 
 use function Filevora\Testing\samplePng;
@@ -91,12 +89,9 @@ final class RedisQueueTest extends TestCase
             $this->markTestSkipped('redis-server is not installed or did not start.');
         }
 
-        return createFiles([
-            'env' => 'test',
-            'storage' => ['driver' => 'filesystem', 'root' => $dir . '/objects'],
+        return $this->newFiles([
             'processing' => ['mode' => 'worker', 'spawn' => 'never'],
             'queue' => ['redisUrl' => $this->redis->url],
-            'signingSecret' => 'filevora-test-signing-secret',
-        ], ['FILES_ENV' => 'test']);
+        ]);
     }
 }

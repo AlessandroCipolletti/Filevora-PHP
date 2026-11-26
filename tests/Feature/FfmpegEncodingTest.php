@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace Filevora\Tests\Feature;
 
-use function Filevora\createFiles;
-
 use Filevora\Processors\Media;
 
 use function Filevora\Testing\samplePng;
@@ -20,23 +18,19 @@ final class FfmpegEncodingTest extends TestCase
     #[Group('cap:video-audio-ffmpeg')]
     public function testWorkerStreamsFfmpegProgressViaStubBinaryWithoutShell(): void
     {
-        $dir = $this->tempDir('fv-ffmpeg-stub');
         $binDir = dirname(__DIR__, 2) . '/.phpunit.cache/stubs-' . bin2hex(random_bytes(4));
         @mkdir($binDir, 0700, true);
         try {
             [$ffmpegStub, $ffprobeStub] = $this->writeFfmpegStubs($binDir);
 
-            $files = createFiles([
-                'env' => 'test',
-                'storage' => ['driver' => 'filesystem', 'root' => $dir . '/objects'],
+            $files = $this->newFiles([
                 'processing' => [
                     'mode' => 'worker',
                     'spawn' => 'never',
                     'ffmpegPath' => $ffmpegStub,
                     'ffprobePath' => $ffprobeStub,
                 ],
-                'signingSecret' => 'filevora-test-signing-secret',
-            ], ['FILES_ENV' => 'test']);
+            ]);
 
             // Minimal MP4 ftyp header so Mime::sniff detects video/mp4.
             $mp4Bytes = "\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" . str_repeat("\x00", 64);
@@ -78,12 +72,7 @@ final class FfmpegEncodingTest extends TestCase
             $sampleMp4,
         ], 30);
 
-        $files = createFiles([
-            'env' => 'test',
-            'storage' => ['driver' => 'filesystem', 'root' => $dir . '/objects'],
-            'processing' => ['mode' => 'worker', 'spawn' => 'never'],
-            'signingSecret' => 'filevora-test-signing-secret',
-        ], ['FILES_ENV' => 'test']);
+        $files = $this->newFiles(['processing' => ['mode' => 'worker', 'spawn' => 'never']]);
 
         $video = uploadBytes($files, 'clip.mp4', 'video/mp4', (string) file_get_contents($sampleMp4), $this->ctx, ['preset' => 'web-optimized']);
         $this->assertNotSame('ready', $video['processingState']);

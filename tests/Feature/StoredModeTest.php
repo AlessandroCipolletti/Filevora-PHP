@@ -40,12 +40,7 @@ final class StoredModeTest extends TestCase
     #[Group('cap:doctor')]
     public function testDoctorPassesWithFilesystemDefaults(): void
     {
-        $dir = $this->tempDir();
-        $files = createFiles([
-            'env' => 'test',
-            'storage' => ['driver' => 'filesystem', 'root' => $dir . '/objects'],
-            'processing' => ['mode' => 'sync', 'spawn' => 'never'],
-        ], []);
+        $files = $this->newFiles();
 
         $this->assertTrue($files->doctor()['ok']);
     }
