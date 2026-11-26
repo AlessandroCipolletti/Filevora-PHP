@@ -1,0 +1,2106 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Filevora\Server;
+
+use Filevora\Descriptions\Gemini;
+use Filevora\Metadata\LiteStore;
+use Filevora\Metadata\SqlStore;
+use Filevora\Metadata\Store;
+use Filevora\Mime;
+use Filevora\Presets\Presets;
+use Filevora\Processors\Documents;
+use Filevora\Remote\Remote;
+use Filevora\Retention\Cleanup;
+use Filevora\Safety\Scanner;
+use Filevora\Security\Tokens;
+use Filevora\Storage\FilesystemStorage;
+use Filevora\Storage\Keys;
+use Filevora\Storage\S3Storage;
+use Filevora\Storage\Storage;
+use Filevora\Support;
+use Filevora\Webhooks\Webhook;
+use Filevora\Worker\Pipeline;
+use Filevora\Worker\Queue;
+
+/**
+ * In-process Filevora API. Every HTTP route calls one of these methods.
+ * The host authenticates the caller and passes a principal. Filevora does not.
+ */
+final class FileService
+{
+    private ?Storage $storage = null;
+    private ?Store $metadata = null;
+    private ?Queue $queue = null;
+    private ?Pipeline $pipeline = null;
+
+    /** @param array<string, mixed> $config */
+    public function __construct(public readonly array $config)
+    {
+    }
+
+    public function storage(): Storage
+    {
+        if ($this->storage instanceof Storage) {
+            return $this->storage;
+        }
+        $driver = $this->config['storage']['driver'];
+        if ($driver === 's3') {
+            $this->storage = new S3Storage($this->config['storage']['s3']);
+        } else {
+            $this->storage = new FilesystemStorage((string) $this->config['storage']['root']);
+        }
+
+        return $this->storage;
+    }
+
+    public function store(): Store
+    {
+        if ($this->metadata instanceof Store) {
+            return $this->metadata;
+        }
+        if ($this->config['metadata']['mode'] === 'lite') {
+            $this->metadata = new LiteStore($this->storage());
+        } else {
+            $this->metadata = SqlStore::open($this->config['metadata']);
+        }
+
+        return $this->metadata;
+    }
+
+    public function storageRoot(): string
+    {
+        $root = (string) $this->config['storage']['root'];
+        if (!is_dir($root) && !mkdir($root, 0700, true) && !is_dir($root)) {
+            throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        }
+        $real = realpath($root);
+
+        return $real === false ? $root : $real;
+    }
+
+    public function queue(): Queue
+    {
+        return $this->queue ??= new Queue($this);
+    }
+
+    public function pipeline(): Pipeline
+    {
+        return $this->pipeline ??= new Pipeline($this);
+    }
+
+    public function close(): void
+    {
+        $this->metadata?->close();
+        $this->storage?->close();
+    }
+
+    /** @param array<string, mixed> $input @param array<string, mixed> $ctx */
+    public function createUploadSession(array $input, array $ctx): array
+    {
+        $this->assertUploadFields($input);
+        $filename = Support::sanitizeFilename((string) $input['filename']);
+        $mime = strtolower((string) $input['mimeType']);
+        $bytes = (int) $input['bytes'];
+        $policy = is_array($ctx['policy'] ?? null) ? $ctx['policy'] : [];
+        $max = (int) $this->config['defaults']['maxFileBytes'];
+        if (isset($policy['maxFileBytes'])) {
+            $max = min($max, (int) $policy['maxFileBytes']);
+        }
+        if ($bytes < 1 || $bytes > $max) {
+            throw \Filevora\fail('FILE_TOO_LARGE');
+        }
+        $allow = $this->config['defaults']['allowedMimeTypes'];
+        if (!empty($policy['allowedMimeTypes']) && is_array($policy['allowedMimeTypes'])) {
+            if (!Mime::allowed($mime, $policy['allowedMimeTypes']) || !Mime::allowed($mime, $allow)) {
+                throw \Filevora\fail('UNSUPPORTED_MIME');
+            }
+        } elseif (!Mime::allowed($mime, $allow)) {
+            throw \Filevora\fail('UNSUPPORTED_MIME');
+        }
+        $checksum = $this->normalizeChecksum($input['checksum'] ?? null);
+        $metadata = $this->metadataWithWebhook($input);
+        $preset = (string) ($input['preset'] ?? $this->config['defaults']['preset']);
+        Presets::assertConfigured($preset, $this->config['presets']);
+        $describe = $this->describeIntent($input['describe'] ?? null);
+        $visibility = $this->visibility($input['visibility'] ?? null);
+        $this->assertQuota($ctx, $bytes);
+        $tenant = $this->tenant($ctx);
+        $owner = (string) ($ctx['ownerId'] ?? ($policy['ownerId'] ?? $ctx['principal']['id']));
+        if (!empty($input['idempotencyKey'])) {
+            $existing = $this->store()->sessionByIdempotency($tenant, (string) $input['idempotencyKey']);
+            if ($existing !== null) {
+                if ((int) $existing['declared_bytes'] !== $bytes || strtolower((string) $existing['declared_mime']) !== $mime || Support::sanitizeFilename((string) $existing['filename']) !== $filename) {
+                    throw \Filevora\fail('IDEMPOTENCY_CONFLICT');
+                }
+                if ($describe) {
+                    $this->markDescribePending((string) $existing['file_id']);
+                }
+
+                return $this->presentSession($existing);
+            }
+        }
+        $partSize = (int) $this->config['upload']['chunkBytes'];
+        $partCount = (int) ceil($bytes / $partSize);
+        if ($partCount > 10000) {
+            throw \Filevora\fail('FILE_TOO_LARGE');
+        }
+        $now = Support::nowIso();
+        $fileId = Support::createId('file');
+        $sessionId = Support::createId('upl');
+        $transport = $this->config['storage']['driver'] === 's3' ? 's3-multipart' : 'chunked-http';
+        $file = $this->newAsset($fileId, $tenant, $owner, $filename, $mime, $bytes, $visibility, $preset, $metadata, $now);
+        $session = [
+            'id' => $sessionId,
+            'file_id' => $fileId,
+            'tenant_id' => $tenant,
+            'owner_id' => (string) $ctx['principal']['id'],
+            'status' => 'authorized',
+            'transport' => $transport,
+            'part_size' => $partSize,
+            'declared_bytes' => $bytes,
+            'part_count' => $partCount,
+            'expires_at' => Support::addSeconds($now, (int) $this->config['upload']['sessionTtlSeconds']),
+            'idempotency_key' => $input['idempotencyKey'] ?? null,
+            'declared_mime' => $mime,
+            'filename' => $filename,
+            'preset' => $preset,
+            'metadata_json' => $metadata,
+            'checksum' => $checksum,
+            'created_at' => $now,
+            'parts_json' => '[]',
+        ];
+        $this->store()->transaction(function () use ($file, $session, $describe) {
+            $this->store()->insertAsset($file);
+            $this->store()->saveSession($session);
+            if ($describe) {
+                $this->markDescribePending($file['id']);
+            }
+        });
+        if ($transport === 's3-multipart') {
+            $key = Keys::originalKey($tenant, $fileId, $mime);
+            try {
+                $upload = $this->s3()->createMultipartUpload($key, $mime);
+            } catch (\Throwable) {
+                throw \Filevora\fail('STORAGE_UNAVAILABLE');
+            }
+            $session['storage_upload_id'] = $upload['uploadId'];
+            $session['object_key'] = $key;
+            $this->store()->saveSession($session);
+        }
+
+        return $this->presentSession($session);
+    }
+
+    /** @param array<string, mixed> $ctx */
+    public function getUploadSession(string $sessionId, array $ctx): array
+    {
+        return $this->presentSession($this->requireSession($sessionId, $ctx, false));
+    }
+
+    /** @param array<string, mixed> $ctx @return array<string, string> */
+    public function partUploadUrls(string $sessionId, array $ctx): array
+    {
+        $session = $this->requireSession($sessionId, $ctx, false);
+        if (($session['transport'] ?? '') !== 's3-multipart' || empty($session['storage_upload_id']) || empty($session['object_key'])) {
+            return [];
+        }
+        $urls = [];
+        $ttl = (int) $this->config['storage']['s3']['uploadGrantTtlSeconds'];
+        for ($part = 1; $part <= (int) $session['part_count']; $part++) {
+            $signed = $this->s3()->signPart((string) $session['object_key'], (string) $session['storage_upload_id'], $part, $ttl);
+            $urls[(string) $part] = $signed['url'];
+        }
+
+        return $urls;
+    }
+
+    /** @param array<string, mixed> $ctx @return array{partNumber:int,etag:string,bytes:int} */
+    public function writePart(string $sessionId, int $partNumber, string $body, array $ctx): array
+    {
+        $session = $this->requireSession($sessionId, $ctx, true);
+        if ($partNumber < 1 || $partNumber > (int) $session['part_count']) {
+            throw \Filevora\fail('UPLOAD_PART_MISSING', ['message' => 'The part number is outside the session.']);
+        }
+        $expected = $this->expectedPartBytes($session, $partNumber);
+        if (strlen($body) !== $expected) {
+            throw \Filevora\fail('UPLOAD_SIZE_MISMATCH');
+        }
+        $key = Keys::partKey((string) $session['tenant_id'], (string) $session['file_id'], $partNumber);
+        $stored = $this->storage()->putObject($key, $body, 'application/octet-stream');
+        $this->store()->savePart($sessionId, [
+            'upload_session_id' => $sessionId,
+            'part_number' => $partNumber,
+            'etag' => $stored['etag'],
+            'checksum' => $stored['checksum'],
+            'bytes' => $stored['bytes'],
+            'object_key' => $key,
+            'completed_at' => Support::nowIso(),
+        ]);
+        $session['status'] = 'uploading';
+        $this->store()->saveSession($session);
+        $this->store()->updateAsset((string) $session['file_id'], [
+            'upload_state' => 'uploading',
+            'updated_at' => Support::nowIso(),
+        ]);
+
+        return ['partNumber' => $partNumber, 'etag' => $stored['etag'], 'bytes' => $stored['bytes']];
+    }
+
+    /** @param array<string, mixed> $input @param array<string, mixed> $ctx */
+    public function completeUpload(string $sessionId, array $input, array $ctx): array
+    {
+        $session = $this->requireSession($sessionId, $ctx, false);
+        if (($session['status'] ?? '') === 'verified') {
+            return $this->get((string) $session['file_id'], $ctx);
+        }
+        $session = $this->requireSession($sessionId, $ctx, true);
+        if (($session['transport'] ?? '') === 's3-multipart') {
+            return $this->completeDirectUpload($sessionId, $input, $ctx);
+        }
+        $parts = $this->store()->parts($sessionId);
+        $count = (int) $session['part_count'];
+        if (count($parts) !== $count) {
+            throw \Filevora\fail('UPLOAD_PART_MISSING');
+        }
+        $byNumber = [];
+        $sum = 0;
+        foreach ($parts as $part) {
+            $byNumber[(int) $part['part_number']] = $part;
+            $sum += (int) $part['bytes'];
+        }
+        for ($n = 1; $n <= $count; $n++) {
+            if (!isset($byNumber[$n])) {
+                throw \Filevora\fail('UPLOAD_PART_MISSING');
+            }
+        }
+        if (!empty($input['parts']) && is_array($input['parts'])) {
+            foreach ($input['parts'] as $claimed) {
+                $number = (int) ($claimed['partNumber'] ?? 0);
+                $etag = (string) ($claimed['etag'] ?? '');
+                if (!isset($byNumber[$number]) || !hash_equals((string) $byNumber[$number]['etag'], $etag)) {
+                    throw \Filevora\fail('UPLOAD_PART_MISSING');
+                }
+            }
+        }
+        if ($sum !== (int) $session['declared_bytes']) {
+            throw \Filevora\fail('UPLOAD_SIZE_MISMATCH');
+        }
+        $prefix = $this->storage()->getObjectRange((string) $byNumber[1]['object_key'], 0, 63);
+        $detected = $this->resolveDetected($prefix, (string) $session['declared_mime']);
+        $this->assertDetectedSize(strlen($prefix) > 0 ? $sum : $sum, $detected);
+        $keys = [];
+        for ($n = 1; $n <= $count; $n++) {
+            $keys[] = (string) $byNumber[$n]['object_key'];
+        }
+        $dest = Keys::originalKey((string) $session['tenant_id'], (string) $session['file_id'], $detected);
+        $assembled = $this->storage()->concat($keys, $dest, $detected);
+        if ($assembled['bytes'] !== (int) $session['declared_bytes']) {
+            $this->storage()->deleteObject($dest);
+            throw \Filevora\fail('UPLOAD_SIZE_MISMATCH');
+        }
+        $expected = $this->normalizeChecksum($input['checksum'] ?? ($session['checksum'] ?? null));
+        if ($expected !== null && !hash_equals($expected, (string) $assembled['checksum'])) {
+            $this->storage()->deleteObject($dest);
+            throw \Filevora\fail('CHECKSUM_MISMATCH');
+        }
+        $now = Support::nowIso();
+        $this->store()->updateAsset((string) $session['file_id'], [
+            'detected_mime' => $detected,
+            'bytes' => $assembled['bytes'],
+            'checksum' => $assembled['checksum'],
+            'original_object_key' => $dest,
+            'upload_state' => 'verified',
+            'updated_at' => $now,
+        ]);
+        $session['status'] = 'verified';
+        $this->store()->saveSession($session);
+        foreach ($keys as $key) {
+            $this->storage()->deleteObject($key);
+        }
+        $this->afterVerified((string) $session['file_id'], $ctx);
+
+        return $this->get((string) $session['file_id'], $ctx);
+    }
+
+    /** @param array<string, mixed> $ctx */
+    public function abortUpload(string $sessionId, array $ctx): void
+    {
+        $session = $this->requireSession($sessionId, $ctx, false);
+        if (($session['status'] ?? '') === 'verified') {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'A verified upload cannot be aborted.']);
+        }
+        foreach ($this->store()->parts($sessionId) as $part) {
+            if (!empty($part['object_key'])) {
+                $this->storage()->deleteObject((string) $part['object_key']);
+            }
+        }
+        $session['status'] = 'aborted';
+        $this->store()->saveSession($session);
+        $now = Support::nowIso();
+        $this->store()->updateAsset((string) $session['file_id'], [
+            'upload_state' => 'aborted',
+            'deleted_at' => $now,
+            'updated_at' => $now,
+        ]);
+    }
+
+    /** @param array<string, mixed> $input @param array<string, mixed> $ctx */
+    public function createDirectUpload(array $input, array $ctx): array
+    {
+        if ($this->config['storage']['driver'] !== 's3') {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'Direct upload needs S3 storage. Set storage.driver to s3 or FILES_S3_BUCKET.']);
+        }
+        $this->assertUploadFields($input);
+        $bytes = (int) $input['bytes'];
+        $mime = (string) $input['mimeType'];
+        if ($bytes < 1 || $bytes > (int) $this->config['defaults']['maxFileBytes']) {
+            throw \Filevora\fail('FILE_TOO_LARGE');
+        }
+        if (!Mime::allowed($mime, $this->config['defaults']['allowedMimeTypes'])) {
+            throw \Filevora\fail('UNSUPPORTED_MIME');
+        }
+        $preset = (string) ($input['preset'] ?? $this->config['defaults']['preset']);
+        if (isset($input['preset'])) {
+            Presets::assertConfigured($preset, $this->config['presets']);
+        }
+        $describe = $this->describeIntent($input['describe'] ?? null);
+        $mode = (string) ($input['mode'] ?? ($bytes >= (int) $this->config['storage']['s3']['multipartThresholdBytes'] ? 'multipart' : 'single'));
+        $partSize = $mode === 'single' ? $bytes : (int) $this->config['upload']['chunkBytes'];
+        $partCount = $mode === 'single' ? 1 : (int) ceil($bytes / $partSize);
+        if ($partCount > 10000) {
+            throw \Filevora\fail('FILE_TOO_LARGE');
+        }
+        $now = Support::nowIso();
+        $tenant = $this->tenant($ctx);
+        $fileId = Support::createId('file');
+        $sessionId = Support::createId('upl');
+        $file = $this->newAsset($fileId, $tenant, (string) $ctx['principal']['id'], Support::sanitizeFilename((string) $input['filename']), $mime, $bytes, 'private', $preset, '{}', $now);
+        $session = [
+            'id' => $sessionId,
+            'file_id' => $fileId,
+            'tenant_id' => $tenant,
+            'owner_id' => (string) $ctx['principal']['id'],
+            'status' => 'authorized',
+            'transport' => $mode === 'single' ? 's3-put' : 's3-multipart',
+            'part_size' => $partSize,
+            'declared_bytes' => $bytes,
+            'part_count' => $partCount,
+            'expires_at' => Support::addSeconds($now, (int) $this->config['upload']['sessionTtlSeconds']),
+            'idempotency_key' => null,
+            'declared_mime' => $mime,
+            'filename' => $file['original_name'],
+            'preset' => $preset,
+            'metadata_json' => '{}',
+            'checksum' => null,
+            'created_at' => $now,
+            'parts_json' => '[]',
+        ];
+        $this->store()->insertAsset($file);
+        $this->store()->saveSession($session);
+        if ($describe) {
+            $this->markDescribePending($fileId);
+        }
+        $key = Keys::originalKey($tenant, $fileId, $mime);
+        $ttl = (int) $this->config['storage']['s3']['uploadGrantTtlSeconds'];
+        try {
+            if ($mode === 'single') {
+                $signed = $this->s3()->signPut($key, $mime, $bytes, $ttl);
+                $session['object_key'] = $key;
+                $this->store()->saveSession($session);
+
+                return [
+                    'mode' => 'single',
+                    'sessionId' => $sessionId,
+                    'fileId' => $fileId,
+                    'key' => $key,
+                    'expiresAt' => $signed['expiresAt'],
+                    'url' => $signed['url'],
+                    'headers' => $signed['headers'],
+                ];
+            }
+            $created = $this->s3()->createMultipartUpload($key, $mime);
+            $session['object_key'] = $key;
+            $session['storage_upload_id'] = $created['uploadId'];
+            $this->store()->saveSession($session);
+            $parts = [];
+            for ($part = 1; $part <= $partCount; $part++) {
+                $signed = $this->s3()->signPart($key, $created['uploadId'], $part, $ttl);
+                $parts[] = ['partNumber' => $part, 'url' => $signed['url'], 'expiresAt' => $signed['expiresAt']];
+            }
+
+            return [
+                'mode' => 'multipart',
+                'sessionId' => $sessionId,
+                'fileId' => $fileId,
+                'key' => $key,
+                'expiresAt' => $session['expires_at'],
+                'uploadId' => $created['uploadId'],
+                'partSize' => $partSize,
+                'parts' => $parts,
+            ];
+        } catch (\Filevora\Errors\FileSdkError $error) {
+            throw $error;
+        } catch (\Throwable) {
+            throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        }
+    }
+
+    /** @param array<string, mixed> $input @param array<string, mixed> $ctx */
+    public function completeDirectUpload(string $sessionId, array $input, array $ctx): array
+    {
+        if (array_key_exists('describe', $input)) {
+            if ($input['describe'] === false) {
+                $this->store()->updateAsset((string) $this->requireSession($sessionId, $ctx, false)['file_id'], [
+                    'describe_requested' => 0,
+                    'description_status' => null,
+                ]);
+            } elseif ($input['describe'] === true) {
+                $this->describeIntent(true);
+                $this->markDescribePending((string) $this->requireSession($sessionId, $ctx, false)['file_id']);
+            }
+        }
+        $session = $this->requireSession($sessionId, $ctx, true);
+        if (empty($session['object_key'])) {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'This session is not a direct S3 upload.']);
+        }
+        if (($session['transport'] ?? '') === 's3-multipart') {
+            $claimed = [];
+            foreach ($input['parts'] ?? [] as $part) {
+                if (is_array($part) && isset($part['partNumber'], $part['etag'])) {
+                    $claimed[] = ['partNumber' => (int) $part['partNumber'], 'etag' => (string) $part['etag']];
+                }
+            }
+            if (count($claimed) !== (int) $session['part_count'] || empty($session['storage_upload_id'])) {
+                throw \Filevora\fail('UPLOAD_PART_MISSING');
+            }
+            usort($claimed, static fn ($a, $b) => $a['partNumber'] <=> $b['partNumber']);
+            $done = $this->s3()->completeMultipartUpload((string) $session['object_key'], (string) $session['storage_upload_id'], $claimed);
+            if ((int) $done['bytes'] !== (int) $session['declared_bytes']) {
+                throw \Filevora\fail('UPLOAD_SIZE_MISMATCH');
+            }
+        } else {
+            $head = $this->storage()->headObject((string) $session['object_key']);
+            if ($head === null) {
+                throw \Filevora\fail('UPLOAD_PART_MISSING', ['message' => 'The object is not in the bucket yet.']);
+            }
+            if ((int) $head['bytes'] !== (int) $session['declared_bytes']) {
+                throw \Filevora\fail('UPLOAD_SIZE_MISMATCH');
+            }
+        }
+        $bytes = $this->storage()->getObject((string) $session['object_key']);
+        $detected = $this->resolveDetected(substr($bytes, 0, 64), (string) $session['declared_mime']);
+        $checksum = Support::sha256($bytes);
+        $given = $this->normalizeChecksum($input['checksum'] ?? null);
+        if ($given !== null && !hash_equals($given, $checksum)) {
+            throw \Filevora\fail('CHECKSUM_MISMATCH');
+        }
+        $this->assertDetectedSize(strlen($bytes), $detected);
+        $now = Support::nowIso();
+        $this->store()->updateAsset((string) $session['file_id'], [
+            'detected_mime' => $detected,
+            'bytes' => strlen($bytes),
+            'checksum' => $checksum,
+            'original_object_key' => $session['object_key'],
+            'upload_state' => 'verified',
+            'updated_at' => $now,
+        ]);
+        $session['status'] = 'verified';
+        $this->store()->saveSession($session);
+        $this->afterVerified((string) $session['file_id'], $ctx);
+
+        return $this->get((string) $session['file_id'], $ctx);
+    }
+
+    /** @param array<string, mixed> $input @param array<string, mixed> $ctx */
+    public function createFromUrl(array $input, array $ctx): array
+    {
+        if (empty($input['url']) || !is_string($input['url'])) {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'url is required.']);
+        }
+        Remote::assertUrl($input['url'], $this->config['remote'], true);
+        $preset = (string) ($input['preset'] ?? $this->config['defaults']['preset']);
+        Presets::assertConfigured($preset, $this->config['presets']);
+        $describe = $this->describeIntent($input['describe'] ?? null);
+        $visibility = $this->visibility($input['visibility'] ?? null);
+        $metadata = $this->metadataWithWebhook($input);
+        $meta = json_decode($metadata, true);
+        if (!is_array($meta)) {
+            $meta = [];
+        }
+        $meta['filevoraSource'] = 'remote-url';
+        $meta['filevoraImportUrl'] = $input['url'];
+        $metadata = Support::json($meta);
+        $path = (string) (parse_url($input['url'], PHP_URL_PATH) ?? '');
+        $filename = Support::sanitizeFilename($path !== '' ? basename($path) : 'remote');
+        $now = Support::nowIso();
+        $fileId = Support::createId('file');
+        $file = $this->newAsset($fileId, $this->tenant($ctx), (string) $ctx['principal']['id'], $filename, 'application/octet-stream', 0, $visibility, $preset, $metadata, $now);
+        $file['upload_state'] = 'uploading';
+        $this->store()->insertAsset($file);
+        if ($describe) {
+            $this->markDescribePending($fileId);
+        }
+        $record = $this->get($fileId, $ctx);
+        $job = $this->job('import', $fileId, $this->tenant($ctx), ['url' => $input['url']]);
+        if ($this->config['processing']['mode'] === 'sync') {
+            try {
+                $this->finishImport($fileId, $input['url']);
+            } catch (\Throwable) {
+                // The asset row records the failure. Callers still receive the id.
+            }
+
+            return $record;
+        }
+        $this->enqueue($job);
+
+        return $record;
+    }
+
+    /** @return array{variants:list<string>,processingState:string} */
+    public function finishImport(string $fileId, ?string $url = null): array
+    {
+        $row = $this->store()->getAsset($fileId);
+        if ($row === null) {
+            throw \Filevora\fail('ASSET_NOT_FOUND');
+        }
+        $meta = json_decode((string) $row['metadata_json'], true);
+        if (!is_array($meta)) {
+            $meta = [];
+        }
+        if ($url === null) {
+            $url = (string) ($meta['filevoraImportUrl'] ?? '');
+        }
+        try {
+            $downloaded = Remote::download($url, $this->config['remote']);
+            $detected = $downloaded['mime'];
+            if ($detected === null || !Mime::allowed($detected, $this->config['defaults']['allowedMimeTypes'])) {
+                throw \Filevora\fail('UNSUPPORTED_MIME');
+            }
+            $this->assertDetectedSize(strlen($downloaded['bytes']), $detected);
+            $key = Keys::originalKey((string) $row['tenant_id'], $fileId, $detected);
+            $stored = $this->storage()->putObject($key, $downloaded['bytes'], $detected);
+            $this->store()->updateAsset($fileId, [
+                'detected_mime' => $detected,
+                'bytes' => $stored['bytes'],
+                'checksum' => $stored['checksum'],
+                'original_object_key' => $key,
+                'upload_state' => 'verified',
+                'updated_at' => Support::nowIso(),
+            ]);
+            $this->afterVerified($fileId, ['principal' => ['id' => $row['owner_id'], 'tenantId' => $row['tenant_id']]]);
+
+            return ['variants' => [], 'processingState' => (string) ($this->store()->getAsset($fileId)['processing_state'] ?? 'ready')];
+        } catch (\Throwable $error) {
+            if (!empty($row['original_object_key'])) {
+                $this->storage()->deleteObject((string) $row['original_object_key']);
+            }
+            $code = $error instanceof \Filevora\Errors\FileSdkError ? $error->code : 'REMOTE_URL_BLOCKED';
+            $meta['filevoraImportError'] = $code;
+            $this->store()->updateAsset($fileId, [
+                'upload_state' => 'expired',
+                'processing_state' => 'failed',
+                'metadata_json' => Support::json($meta),
+                'updated_at' => Support::nowIso(),
+            ]);
+            $this->emitWebhook($fileId, 'processing.failed');
+            if ($error instanceof \Filevora\Errors\FileSdkError) {
+                throw $error;
+            }
+            throw \Filevora\fail('REMOTE_URL_BLOCKED');
+        }
+    }
+
+    /** @param array<string, mixed> $ctx @param array{detailed?:bool} $options */
+    public function get(string $fileId, array $ctx, array $options = []): array
+    {
+        $row = $this->requireAsset($fileId, $ctx);
+
+        return $this->record($row, $options['detailed'] ?? true);
+    }
+
+    /** @param list<string> $assetIds @param array<string, mixed> $ctx @return list<array<string, mixed>> */
+    public function getMany(array $assetIds, array $ctx): array
+    {
+        $ids = [];
+        foreach ($assetIds as $id) {
+            if (is_string($id)) {
+                $ids[] = $id;
+            }
+        }
+        if ($this->config['metadata']['mode'] === 'lite' && count($ids) > 20) {
+            throw \Filevora\fail('FEATURE_REQUIRES_STORED_MODE', ['message' => 'Lite batch get is capped at 20 asset ids.']);
+        }
+        $detailed = count($ids) <= 20;
+        $out = [];
+        foreach ($ids as $id) {
+            try {
+                $out[] = $this->get($id, $ctx, ['detailed' => $detailed]);
+            } catch (\Filevora\Errors\FileSdkError $error) {
+                if ($error->code !== 'ASSET_NOT_FOUND') {
+                    throw $error;
+                }
+            }
+        }
+
+        return $out;
+    }
+
+    /** @param array<string, mixed> $query @param array<string, mixed> $ctx */
+    public function list(array $query, array $ctx): array
+    {
+        $parsed = ListQuery::parse($query);
+        $this->assertListMode($parsed);
+        $rows = $this->matching($ctx, $parsed);
+        $limit = $parsed['limit'];
+        $page = array_slice($rows, 0, $limit);
+        $items = [];
+        foreach ($page as $row) {
+            $items[] = $this->record($row, true);
+        }
+        $next = null;
+        if (isset($rows[$limit])) {
+            $last = $page[$limit - 1];
+            $next = Support::base64Url($this->sortValue($last, $parsed['sort']) . "\n" . $last['id']);
+        }
+
+        return ['items' => $items, 'nextCursor' => $next];
+    }
+
+    /** @param array<string, mixed> $query @param array<string, mixed> $ctx */
+    public function listAssetIds(array $query, array $ctx): array
+    {
+        if ($this->config['metadata']['mode'] !== 'stored') {
+            throw \Filevora\fail('FEATURE_REQUIRES_STORED_MODE');
+        }
+        $page = $this->list($query, $ctx);
+
+        return [
+            'assetIds' => array_map(static fn ($item) => $item['id'], $page['items']),
+            'nextCursor' => $page['nextCursor'],
+        ];
+    }
+
+    /** @param array<string, mixed> $input @param array<string, mixed> $ctx */
+    public function semanticSearch(array $input, array $ctx): array
+    {
+        if ($this->config['metadata']['mode'] !== 'stored') {
+            throw \Filevora\fail('DESCRIPTION_REQUIRES_DATABASE');
+        }
+        if ($this->config['gemini']['apiKey'] === '') {
+            throw \Filevora\fail('DESCRIPTION_NOT_CONFIGURED');
+        }
+        $query = trim(preg_replace('/\s+/', ' ', (string) ($input['query'] ?? '')) ?? '');
+        if ($query === '' || strlen($query) > 2000) {
+            throw \Filevora\fail('SEMANTIC_SEARCH_QUERY_INVALID', ['message' => 'query must be 1 to 2000 characters.']);
+        }
+        $minScore = (float) ($input['minScore'] ?? $this->config['gemini']['semanticSearchMinScore']);
+        if ($minScore < 0 || $minScore > 1) {
+            throw \Filevora\fail('SEMANTIC_SEARCH_QUERY_INVALID', ['message' => 'minScore must be from 0 to 1.']);
+        }
+        $maxResults = (int) ($input['maxResults'] ?? $this->config['gemini']['semanticSearchMaxResults']);
+        if ($maxResults < 1 || $maxResults > 1000) {
+            throw \Filevora\fail('SEMANTIC_SEARCH_QUERY_INVALID', ['message' => 'maxResults must be from 1 to 1000.']);
+        }
+        $limit = (int) ($input['limit'] ?? 20);
+        if ($limit < 1 || $limit > 100) {
+            throw \Filevora\fail('SEMANTIC_SEARCH_QUERY_INVALID', ['message' => 'limit must be from 1 to 100.']);
+        }
+        try {
+            $filters = ListQuery::parse($input);
+        } catch (\Filevora\Errors\FileSdkError $error) {
+            throw \Filevora\fail('SEMANTIC_SEARCH_QUERY_INVALID', ['message' => $error->getMessage()]);
+        }
+        $vector = Gemini::embedQuery($this->config['gemini'], $query);
+        $model = (string) $this->config['gemini']['embeddingModel'];
+        $dimensions = count($vector);
+        $hits = [];
+        $after = null;
+        $scored = 0;
+        do {
+            $batch = $this->store()->scanEmbeddings($this->tenant($ctx), $model, $dimensions, $after, 500);
+            if ($batch === []) {
+                break;
+            }
+            foreach ($batch as $row) {
+                $after = (string) $row['asset_id'];
+                $blob = $row['embedding'];
+                if (!is_string($blob) || strlen($blob) !== $dimensions * 4) {
+                    continue;
+                }
+                $asset = $this->store()->getAsset((string) $row['asset_id']);
+                if ($asset === null || !$this->rowMatches($asset, $filters, $this->tenant($ctx))) {
+                    continue;
+                }
+                $candidate = array_values(unpack('g*', $blob) ?: []);
+                $score = 0.0;
+                foreach ($vector as $i => $component) {
+                    $score += $component * ($candidate[$i] ?? 0);
+                }
+                $scored++;
+                if ($score < $minScore) {
+                    continue;
+                }
+                $hits[] = ['score' => round($score, 6), 'id' => (string) $row['asset_id']];
+            }
+        } while (count($batch) === 500);
+        usort($hits, static function ($a, $b) {
+            if ($a['score'] === $b['score']) {
+                return $b['id'] <=> $a['id'];
+            }
+
+            return $b['score'] <=> $a['score'];
+        });
+        $capped = count($hits) > $maxResults;
+        $hits = array_slice($hits, 0, $maxResults);
+        $page = array_slice($hits, 0, $limit);
+        $items = [];
+        foreach ($page as $hit) {
+            $items[] = ['score' => $hit['score'], 'file' => $this->get($hit['id'], $ctx)];
+        }
+        $next = count($hits) > $limit ? Support::base64Url(Support::json(['v' => 1, 'id' => $page[$limit - 1]['id']])) : null;
+
+        return [
+            'items' => $items,
+            'nextCursor' => $next,
+            'meta' => [
+                'model' => $model,
+                'dimensions' => $dimensions,
+                'minScore' => $minScore,
+                'maxResults' => $maxResults,
+                'candidatesScored' => $scored,
+                'capped' => $capped,
+            ],
+        ];
+    }
+
+    /** @param array<string, mixed> $ctx */
+    public function delete(string $fileId, array $ctx): void
+    {
+        $row = $this->requireAsset($fileId, $ctx);
+        $prefix = Keys::tenantPath((string) $row['tenant_id']) . '/' . $fileId . '_';
+        foreach ($this->storage()->list($prefix) as $object) {
+            $this->storage()->deleteObject($object['key']);
+        }
+        if (!empty($row['original_object_key'])) {
+            $this->storage()->deleteObject((string) $row['original_object_key']);
+        }
+        $now = Support::nowIso();
+        $this->store()->updateAsset($fileId, ['deleted_at' => $now, 'processing_state' => 'deleted', 'updated_at' => $now]);
+        $this->store()->markVariantsDeleted($fileId);
+        if ($this->config['metadata']['mode'] === 'stored') {
+            $this->store()->deleteEmbedding($fileId);
+        }
+    }
+
+    /** @param array<string, mixed> $options @param array<string, mixed> $ctx */
+    public function getDeliveryUrls(string $fileId, array $options, array $ctx): array
+    {
+        $record = $this->get($fileId, $ctx);
+        $row = $this->requireAsset($fileId, $ctx);
+        if (($row['upload_state'] ?? '') !== 'verified' || empty($row['checksum'])) {
+            throw \Filevora\fail('NOT_FOUND');
+        }
+        $this->store()->updateAsset($fileId, ['last_accessed_at' => Support::nowIso()]);
+        $ttl = (int) ($options['expiresInSeconds'] ?? $this->config['delivery']['urlTtlSeconds']);
+        if ($ttl < 30 || $ttl > 86400) {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'Delivery TTL is outside the allowed range.']);
+        }
+        $base = rtrim((string) ($options['baseUrl'] ?? ($this->config['publicBaseUrl'] ?? 'http://localhost')), '/');
+        $versions = $this->versionTargets($row, $base, $ttl);
+        $original = $versions['_original'] ?? null;
+        unset($versions['_original']);
+
+        return [
+            'id' => $fileId,
+            'assetId' => $fileId,
+            'status' => $record['processingState'],
+            'original' => $original,
+            'variants' => $versions,
+            'versions' => $original ? ['_original' => $original] + $versions : $versions,
+            'asset' => $record['asset'],
+        ];
+    }
+
+    /** @param array<string, mixed> $options @param array<string, mixed> $ctx @return array{url:string,expiresAt:string} */
+    public function signUrl(string $assetId, array $options, array $ctx): array
+    {
+        $row = $this->requireAsset($assetId, $ctx);
+        $ttl = (int) ($options['expiresIn'] ?? $this->config['delivery']['urlTtlSeconds']);
+        if ($ttl < 30 || $ttl > 86400) {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'Delivery TTL is outside the allowed range.']);
+        }
+        $version = Tokens::versionTokenName((string) ($options['version'] ?? '_original'));
+        $claims = [
+            'f' => $assetId,
+            'n' => $version,
+            'exp' => time() + $ttl,
+            's' => (string) ($row['url_salt'] ?? ''),
+        ];
+        if (!empty($options['download'])) {
+            $claims['d'] = Support::safeDownloadName((string) $options['download']);
+        }
+        if (!empty($options['ip'])) {
+            $claims['ip'] = (string) $options['ip'];
+        }
+        $secrets = Tokens::secrets($this->config);
+        if ($secrets === []) {
+            throw \Filevora\fail('DELIVERY_MALFORMED', ['message' => 'The delivery token is not a signed payload.']);
+        }
+        $token = Tokens::sign($secrets[0], $claims);
+        $base = rtrim((string) ($options['baseUrl'] ?? ($this->config['publicBaseUrl'] ?? 'http://localhost')), '/');
+        $this->store()->updateAsset($assetId, ['last_accessed_at' => Support::nowIso()]);
+
+        return ['url' => $base . '/content/' . rawurlencode($token), 'expiresAt' => gmdate('Y-m-d\TH:i:s.000\Z', $claims['exp'])];
+    }
+
+    /** @param array{start?:int,end?:int}|null $range @return array<string, mixed> */
+    public function openOriginal(string $token, ?array $range = null, ?string $ip = null): array
+    {
+        $claims = Tokens::verify($token, Tokens::secrets($this->config));
+        if (!empty($claims['ip']) && $claims['ip'] !== $ip) {
+            throw \Filevora\fail('DELIVERY_IP_DENIED', ['message' => 'This URL is bound to ' . $claims['ip'] . '.']);
+        }
+
+        return $this->openClaims($claims, $range, false);
+    }
+
+    /** @param array{start?:int,end?:int}|null $range @return array<string, mixed> */
+    public function openPublic(string $assetId, string $version, ?array $range = null): array
+    {
+        $row = $this->store()->getAsset($assetId);
+        if ($row === null || !empty($row['deleted_at']) || ($row['visibility'] ?? '') !== 'public') {
+            throw \Filevora\fail('DELIVERY_PRIVATE', ['message' => 'A missing or private asset is not served from /public.']);
+        }
+
+        return $this->openClaims(['f' => $assetId, 'n' => Tokens::versionTokenName($version), 'exp' => time() + 60, 's' => ''], $range, true);
+    }
+
+    /** @param array<string, mixed> $ctx */
+    public function setVisibility(string $assetId, string $visibility, array $ctx): array
+    {
+        if ($visibility !== 'public' && $visibility !== 'private') {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'visibility must be public or private.']);
+        }
+        $this->requireAsset($assetId, $ctx);
+        if ($visibility === 'public' && !$this->config['defaults']['allowPublicFiles']) {
+            throw \Filevora\fail('FORBIDDEN', ['message' => 'Public files are disabled.']);
+        }
+        $this->store()->updateAsset($assetId, ['visibility' => $visibility, 'updated_at' => Support::nowIso()]);
+
+        return $this->get($assetId, $ctx);
+    }
+
+    /** @param array<string, mixed> $ctx @return array{assetId:string,revoked:true} */
+    public function revokeUrls(string $assetId, array $ctx): array
+    {
+        $this->requireAsset($assetId, $ctx);
+        $this->store()->updateAsset($assetId, ['url_salt' => Support::base64Url(random_bytes(16)), 'updated_at' => Support::nowIso()]);
+
+        return ['assetId' => $assetId, 'revoked' => true];
+    }
+
+    /** @param array<string, mixed> $ctx */
+    public function touch(string $fileId, array $ctx): void
+    {
+        $this->requireAsset($fileId, $ctx);
+        $now = Support::nowIso();
+        $this->store()->updateAsset($fileId, ['last_touch_at' => $now, 'updated_at' => $now]);
+    }
+
+    /** @param array{dryRun?:bool} $opts @param array<string, mixed> $ctx */
+    public function retentionSweep(array $opts, array $ctx): array
+    {
+        return (new Cleanup($this))->run($this->tenant($ctx), (bool) ($opts['dryRun'] ?? false));
+    }
+
+    /** @param array<string, mixed> $input @param array<string, mixed> $ctx */
+    public function transform(string $assetId, array $input, array $ctx): array
+    {
+        $row = $this->requireAsset($assetId, $ctx);
+        if (empty($row['original_object_key'])) {
+            throw \Filevora\fail('ASSET_NOT_FOUND');
+        }
+        $preset = isset($input['preset']) ? (string) $input['preset'] : null;
+        if ($preset !== null) {
+            Presets::assertConfigured($preset, $this->config['presets']);
+            $def = Presets::get($preset, $this->config['presets']);
+            if (($def['delivery'] ?? '') !== 'transform') {
+                $this->store()->updateAsset($assetId, ['preset' => $preset, 'processing_state' => 'queued', 'updated_at' => Support::nowIso()]);
+                $job = $this->job('preset', $assetId, (string) $row['tenant_id'], ['preset' => $preset]);
+                $this->enqueue($job);
+
+                return ['launched' => true, 'jobId' => $job['id'], 'assetId' => $assetId, 'sourceAssetId' => $assetId, 'replace' => false];
+            }
+            $ops = $def['versions'][0]['ops'] ?? [];
+            foreach ($input['operations'] ?? [] as $extra) {
+                $ops[] = $extra;
+            }
+            $input['operations'] = $ops;
+        }
+        $ops = $input['operations'] ?? [];
+        if (!is_array($ops) || $ops === []) {
+            throw \Filevora\fail('TRANSFORM_REJECTED', ['message' => 'operations is required.']);
+        }
+        $prefix = $this->storage()->getObjectRange((string) $row['original_object_key'], 0, 63);
+        $detected = Mime::sniff($prefix) ?? (string) $row['detected_mime'];
+        if ($detected === null || $detected === '') {
+            throw \Filevora\fail('TRANSFORM_REJECTED', ['message' => 'The original could not be sniffed.']);
+        }
+        $replace = ($input['replace'] ?? true) !== false;
+        $target = $assetId;
+        if (!$replace) {
+            $now = Support::nowIso();
+            $target = Support::createId('file');
+            $meta = json_decode((string) $row['metadata_json'], true);
+            if (!is_array($meta)) {
+                $meta = [];
+            }
+            $meta['filevoraTransform'] = '1';
+            $copy = $this->newAsset($target, (string) $row['tenant_id'], (string) $row['owner_id'], (string) $row['original_name'], $detected, 0, 'private', (string) $this->config['defaults']['preset'], Support::json($meta), $now);
+            $copy['upload_state'] = 'verified';
+            $copy['processing_state'] = 'queued';
+            $copy['detected_mime'] = $detected;
+            $this->store()->insertAsset($copy);
+        } else {
+            $this->store()->updateAsset($assetId, ['processing_state' => 'queued', 'updated_at' => Support::nowIso()]);
+        }
+        $job = $this->job('transform', $target, (string) $row['tenant_id'], [
+            'targetFileId' => $target,
+            'sourceFileId' => $assetId,
+            'sourceKey' => $row['original_object_key'],
+            'mime' => $detected,
+            'operations' => $ops,
+        ], 1);
+        $this->enqueue($job);
+
+        return ['launched' => true, 'jobId' => $job['id'], 'assetId' => $target, 'sourceAssetId' => $assetId, 'replace' => $replace];
+    }
+
+    /** @param list<string> $assetIds @param array<string, mixed> $ctx @return array{assetId:string,jobId:string,sourceAssetIds:list<string>} */
+    public function mergePdfs(array $assetIds, array $ctx, mixed $describe = null): array
+    {
+        if (count($assetIds) < 2 || count($assetIds) > 20) {
+            throw \Filevora\fail('TRANSFORM_REJECTED', ['message' => 'merge needs 2 to 20 PDF assets.']);
+        }
+        foreach ($assetIds as $id) {
+            $row = $this->requireAsset((string) $id, $ctx);
+            if (($row['detected_mime'] ?? '') !== 'application/pdf') {
+                throw \Filevora\fail('TRANSFORM_REJECTED', ['message' => 'Every merged asset must be a PDF.']);
+            }
+        }
+        $now = Support::nowIso();
+        $fileId = Support::createId('file');
+        $file = $this->newAsset($fileId, $this->tenant($ctx), (string) $ctx['principal']['id'], 'merged.pdf', 'application/pdf', 0, 'private', 'pdf-text', '{}', $now);
+        $file['upload_state'] = 'verified';
+        $file['processing_state'] = 'queued';
+        $file['detected_mime'] = 'application/pdf';
+        $this->store()->insertAsset($file);
+        if ($describe === true) {
+            $this->describeIntent(true);
+            $this->markDescribePending($fileId);
+        }
+        $job = $this->job('pdf.merge', $fileId, $this->tenant($ctx), ['sourceIds' => array_values($assetIds)], 1);
+        $this->enqueue($job);
+
+        return ['assetId' => $fileId, 'jobId' => $job['id'], 'sourceAssetIds' => array_values($assetIds)];
+    }
+
+    /** @param list<list<int>> $ranges @param array<string, mixed> $ctx */
+    public function splitPdf(string $assetId, array $ranges, array $ctx, mixed $describe = null): array
+    {
+        $source = $this->requireAsset($assetId, $ctx);
+        if (($source['detected_mime'] ?? '') !== 'application/pdf') {
+            throw \Filevora\fail('TRANSFORM_REJECTED', ['message' => 'split requires a PDF.']);
+        }
+        if (count($ranges) < 1 || count($ranges) > 20) {
+            throw \Filevora\fail('TRANSFORM_REJECTED', ['message' => 'split accepts 1 to 20 ranges.']);
+        }
+        $outputs = [];
+        $ids = [];
+        $now = Support::nowIso();
+        foreach ($ranges as $range) {
+            $id = Support::createId('file');
+            $file = $this->newAsset($id, (string) $source['tenant_id'], (string) $source['owner_id'], 'split.pdf', 'application/pdf', 0, 'private', 'pdf-text', '{}', $now);
+            $file['upload_state'] = 'verified';
+            $file['processing_state'] = 'queued';
+            $file['detected_mime'] = 'application/pdf';
+            $this->store()->insertAsset($file);
+            $ids[] = $id;
+            $outputs[] = ['assetId' => $id, 'pages' => array_values(array_map('intval', $range))];
+        }
+        $this->store()->updateAsset($assetId, ['processing_state' => 'queued', 'updated_at' => $now]);
+        $job = $this->job('pdf.split', $assetId, (string) $source['tenant_id'], ['outputs' => $outputs], 1);
+        $this->enqueue($job);
+
+        return ['sourceAssetId' => $assetId, 'assetIds' => $ids, 'jobId' => $job['id']];
+    }
+
+    /** @param array<string, mixed> $input @param array<string, mixed> $ctx */
+    public function normalize(string $fileId, array $input, array $ctx): array
+    {
+        $row = $this->requireAsset($fileId, $ctx);
+        if (empty($row['original_object_key'])) {
+            throw \Filevora\fail('NOT_FOUND');
+        }
+        $bytes = $this->storage()->getObject((string) $row['original_object_key']);
+        $mime = (string) ($row['detected_mime'] ?: $row['declared_mime']);
+        if ($mime === 'application/pdf' || ($input['kind'] ?? '') === 'pdf') {
+            $parsed = Documents::pdfText($bytes);
+            $body = ['metadata' => $parsed['metadata'], 'pages' => $parsed['pages']];
+        } elseif ($mime === 'text/csv' || ($row['declared_mime'] ?? '') === 'text/csv') {
+            $schema = is_array($input['schema']['columns'] ?? null) ? $input['schema']['columns'] : [];
+            $table = Documents::csv($bytes, $schema, (string) ($input['invalidRows'] ?? 'collect'));
+            $body = $table;
+        } elseif ($mime === 'application/zip' || str_contains((string) $row['declared_mime'], 'spreadsheetml')) {
+            $body = ['rows' => Documents::xlsxRows($bytes, isset($input['sheet']) ? (string) $input['sheet'] : null)];
+        } else {
+            throw \Filevora\fail('UNSUPPORTED_MIME');
+        }
+        $json = Support::json($body);
+        $key = Keys::objectKey((string) $row['tenant_id'], $fileId, 'normalized', 'json');
+        $stored = $this->storage()->putObject($key, $json, 'application/json');
+        $variantId = Support::createId('variant');
+        $this->store()->insertVariant([
+            'id' => $variantId,
+            'file_id' => $fileId,
+            'name' => 'normalized',
+            'recipe_id' => 'normalize',
+            'recipe_version' => 1,
+            'storage_key' => $key,
+            'mime' => 'application/json',
+            'bytes' => $stored['bytes'],
+            'checksum' => $stored['checksum'],
+            'width' => null,
+            'height' => null,
+            'duration_ms' => null,
+            'status' => 'ready',
+            'created_at' => Support::nowIso(),
+        ]);
+
+        return [
+            'fileId' => $fileId,
+            'schemaVersion' => 1,
+            'output' => ['format' => 'json', 'variantId' => $variantId],
+            'body' => $body,
+        ];
+    }
+
+    /** @param array<string, mixed> $ctx */
+    public function describeAsset(string $fileId, array $ctx): array
+    {
+        $this->get($fileId, $ctx);
+        $this->describeIntent(true);
+        $this->markDescribePending($fileId);
+        $this->maybeDescribe($fileId, true);
+
+        return $this->get($fileId, $ctx);
+    }
+
+    /** @param array<string, mixed> $options @param array<string, mixed> $ctx */
+    public function process(string $fileId, array $options, array $ctx): array
+    {
+        $row = $this->requireAsset($fileId, $ctx);
+        if (isset($options['delayMs']) && ($this->config['env'] ?? '') !== 'test') {
+            throw \Filevora\fail('INVALID_RECIPE');
+        }
+        $type = isset($options['delayMs']) ? 'test.hold' : 'preset';
+        $job = $this->job($type, $fileId, (string) $row['tenant_id'], [
+            'preset' => $row['preset'],
+            'delayMs' => $options['delayMs'] ?? null,
+        ]);
+        if ($this->config['processing']['mode'] !== 'sync') {
+            $this->store()->updateAsset($fileId, ['processing_state' => 'queued', 'updated_at' => Support::nowIso()]);
+        }
+        $this->enqueue($job);
+        $state = $this->config['processing']['mode'] === 'sync' ? 'succeeded' : 'queued';
+
+        return $this->presentJob($job, $state);
+    }
+
+    /** @param array<string, mixed> $ctx */
+    public function getJob(string $jobId, array $ctx): array
+    {
+        $job = $this->queue()->get($jobId);
+        if ($job === null || (($job['data']['tenantId'] ?? '') !== $this->tenant($ctx))) {
+            throw \Filevora\fail('NOT_FOUND');
+        }
+        $state = match ($job['state'] ?? '') {
+            'processing' => 'processing',
+            'succeeded' => 'succeeded',
+            'failed' => 'failed',
+            'cancelled' => 'cancelled',
+            default => 'queued',
+        };
+
+        return $this->presentJob($job, $state);
+    }
+
+    /** @param array<string, mixed> $ctx */
+    public function cancelJob(string $jobId, array $ctx): array
+    {
+        $current = $this->getJob($jobId, $ctx);
+        if (in_array($current['state'], ['succeeded', 'failed', 'cancelled'], true)) {
+            return $current;
+        }
+        $this->queue()->remove($jobId);
+        $job = $this->queue()->get($jobId);
+        if ($job !== null) {
+            $this->store()->updateAsset((string) ($job['data']['fileId'] ?? ''), ['processing_state' => 'failed', 'updated_at' => Support::nowIso()]);
+        }
+        $current['state'] = 'cancelled';
+
+        return $current;
+    }
+
+    /** @param array<string, mixed> $ctx @param array{baseUrl?:string} $options */
+    public function processingSnapshot(string $fileId, array $ctx, array $options = []): array
+    {
+        $row = $this->requireAsset($fileId, $ctx);
+        $meta = json_decode((string) ($row['metadata_json'] ?? '{}'), true);
+        if (!is_array($meta)) {
+            $meta = [];
+        }
+        $terminalStates = ['none', 'ready', 'partially_ready', 'failed', 'quarantined', 'deleted'];
+        $state = (string) $row['processing_state'];
+        $upload = (string) $row['upload_state'];
+        $phase = 'processing';
+        $percentage = null;
+        $terminal = in_array($state, $terminalStates, true);
+        $eventState = $state;
+        if (($meta['filevoraSource'] ?? '') === 'remote-url' && $upload !== 'verified') {
+            $phase = 'download';
+            $eventState = $state === 'failed' ? 'failed' : 'downloading';
+            $terminal = $eventState === 'failed';
+        } elseif ($upload === 'uploading' || $upload === 'authorized') {
+            $phase = 'upload';
+            $eventState = $upload;
+            $terminal = false;
+            $session = null;
+            foreach ($this->store()->assetsForTenant((string) $row['tenant_id']) as $candidate) {
+                // Sessions are separate in lite mode.
+            }
+            $percentage = null;
+        }
+        $mime = (string) ($row['detected_mime'] ?: $row['declared_mime']);
+        $quiet = !str_starts_with($mime, 'video/') && !str_starts_with($mime, 'audio/');
+        $event = [
+            'fileId' => $fileId,
+            'assetId' => $fileId,
+            'jobId' => $meta['filevoraJobId'] ?? null,
+            'phase' => $phase,
+            'state' => $eventState,
+            'percentage' => $percentage,
+            'etaMs' => null,
+            'quiet' => $quiet,
+            'terminal' => $terminal,
+        ];
+        if (!empty($meta['filevoraImportError'])) {
+            $event['errorCode'] = $meta['filevoraImportError'];
+        } elseif (!empty($meta['filevoraSafetyError'])) {
+            $event['errorCode'] = $meta['filevoraSafetyError'];
+        }
+        if ($terminal && $eventState !== 'failed' && $upload === 'verified' && !empty($options['baseUrl'])) {
+            $delivery = $this->getDeliveryUrls($fileId, ['baseUrl' => $options['baseUrl']], $ctx);
+            $event['versions'] = $delivery['versions'];
+        }
+
+        return $event;
+    }
+
+    /** @param array<string, mixed> $ctx @param array{baseUrl?:string,intervalMs?:int} $options */
+    public function watchProgress(string $fileId, array $ctx, array $options = []): \Generator
+    {
+        $previous = '';
+        $interval = (int) ($options['intervalMs'] ?? 100);
+        while (true) {
+            $event = $this->processingSnapshot($fileId, $ctx, $options);
+            $json = Support::json($event);
+            if ($json !== $previous && (!$event['quiet'] || $event['terminal'])) {
+                $previous = $json;
+                yield $event;
+            }
+            if ($event['terminal']) {
+                return;
+            }
+            usleep(max(1, $interval) * 1000);
+        }
+    }
+
+    /** @return list<array{name:string,families:list<string>,delivery:string}> */
+    public function listPresets(): array
+    {
+        return Presets::summaries($this->config['presets']);
+    }
+
+    public function migrate(): array
+    {
+        if ($this->config['metadata']['mode'] !== 'stored') {
+            throw \Filevora\fail('FEATURE_REQUIRES_STORED_MODE');
+        }
+        $this->store()->migrate();
+
+        return ['ok' => true, 'mode' => 'stored'];
+    }
+
+    public function doctor(): array
+    {
+        return (new \Filevora\Diagnostics\Doctor($this))->report();
+    }
+
+    public function ensureWorker(): int
+    {
+        if (($this->config['processing']['spawn'] ?? '') !== 'on-demand') {
+            return 0;
+        }
+        $pidFile = $this->storageRoot() . '/.filevora/worker.pid';
+        if (is_file($pidFile)) {
+            $pid = (int) trim((string) file_get_contents($pidFile));
+            if ($pid > 0 && function_exists('posix_kill') && @posix_kill($pid, 0)) {
+                return $pid;
+            }
+        }
+        $bin = dirname(__DIR__, 2) . '/bin/filevora';
+        $cmd = [PHP_BINARY, $bin, 'worker'];
+        $proc = @proc_open($cmd, [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'a'], 2 => ['file', '/dev/null', 'a']], $pipes, null, null, ['bypass_shell' => true]);
+        if (!is_resource($proc)) {
+            return 0;
+        }
+        $status = proc_get_status($proc);
+        $pid = (int) ($status['pid'] ?? 0);
+        $dir = dirname($pidFile);
+        if (!is_dir($dir)) {
+            mkdir($dir, 0700, true);
+        }
+        file_put_contents($pidFile, (string) $pid);
+
+        return $pid;
+    }
+
+    public function markFailed(string $fileId, \Throwable $error): void
+    {
+        if ($fileId === '') {
+            return;
+        }
+        $code = $error instanceof \Filevora\Errors\FileSdkError ? $error->code : 'FFMPEG_FAILED';
+        $state = $code === 'MALWARE_DETECTED' ? 'quarantined' : 'failed';
+        $row = $this->store()->getAsset($fileId);
+        if ($row === null) {
+            return;
+        }
+        $meta = json_decode((string) $row['metadata_json'], true);
+        if (!is_array($meta)) {
+            $meta = [];
+        }
+        if (str_starts_with($code, 'MALWARE_')) {
+            $meta['filevoraSafetyError'] = $code;
+        }
+        $this->store()->updateAsset($fileId, [
+            'processing_state' => $state,
+            'metadata_json' => Support::json($meta),
+            'updated_at' => Support::nowIso(),
+        ]);
+        $this->emitWebhook($fileId, 'processing.failed');
+    }
+
+    public function markDescriptionFailed(string $fileId, \Throwable $error): void
+    {
+        $this->store()->updateAsset($fileId, [
+            'description_status' => 'failed',
+            'description_error' => substr($error->getMessage(), 0, 500),
+            'updated_at' => Support::nowIso(),
+        ]);
+    }
+
+    public function maybeDescribe(string $fileId, bool $allowOriginal): void
+    {
+        $row = $this->store()->getAsset($fileId);
+        if ($row === null || empty($row['describe_requested'])) {
+            return;
+        }
+        if (($row['description_status'] ?? '') === 'done') {
+            return;
+        }
+        $job = $this->job('describe', $fileId, (string) $row['tenant_id'], ['allowOriginal' => $allowOriginal]);
+        try {
+            $this->enqueue($job);
+        } catch (\Throwable) {
+            // A description failure must not fail the upload that queued it.
+        }
+    }
+
+    public function runDescription(string $fileId, bool $allowOriginal): void
+    {
+        $row = $this->store()->getAsset($fileId);
+        if ($row === null || empty($row['describe_requested'])) {
+            return;
+        }
+        if (in_array($row['description_status'] ?? '', ['done', 'failed'], true) && !$allowOriginal) {
+            return;
+        }
+        if ($this->config['metadata']['mode'] !== 'stored') {
+            throw \Filevora\fail('DESCRIPTION_REQUIRES_DATABASE');
+        }
+        if ($this->config['gemini']['apiKey'] === '') {
+            throw \Filevora\fail('DESCRIPTION_NOT_CONFIGURED');
+        }
+        $bytes = $this->storage()->getObject((string) $row['original_object_key']);
+        $mime = (string) ($row['detected_mime'] ?: $row['declared_mime']);
+        $result = Gemini::describe($this->config['gemini'], $bytes, $mime);
+        $this->store()->updateAsset($fileId, [
+            'description_long' => $result['description_long'],
+            'description_short' => $result['description_short'],
+            'description_status' => 'done',
+            'description_error' => null,
+            'described_at' => Support::nowIso(),
+            'description_model' => $this->config['gemini']['model'],
+            'updated_at' => Support::nowIso(),
+        ]);
+        $tags = [];
+        foreach ($result['tags'] as $tag) {
+            if (is_array($tag) && isset($tag['tag'], $tag['category'])) {
+                $tags[] = ['tag' => (string) $tag['tag'], 'category' => (string) $tag['category']];
+            }
+        }
+        $this->store()->replaceTags($fileId, $tags);
+        try {
+            $vector = Gemini::embedDocument($this->config['gemini'], (string) $row['original_name'], $result);
+            $packed = pack('g*', ...$vector);
+            $this->store()->putEmbedding([
+                'asset_id' => $fileId,
+                'tenant_id' => $row['tenant_id'],
+                'model' => $this->config['gemini']['embeddingModel'],
+                'dimensions' => count($vector),
+                'embedding' => $packed,
+                'source' => 'description',
+                'content_hash' => Support::sha256((string) $row['original_name'] . "\n" . $result['description_long']),
+                'embedded_at' => Support::nowIso(),
+            ]);
+        } catch (\Throwable) {
+            $this->store()->deleteEmbedding($fileId);
+        }
+    }
+
+    public function emitWebhook(string $fileId, string $event): void
+    {
+        $row = $this->store()->getAsset($fileId);
+        if ($row === null) {
+            return;
+        }
+        $meta = json_decode((string) $row['metadata_json'], true);
+        if (!is_array($meta)) {
+            $meta = [];
+        }
+        $url = (string) ($meta['filevoraWebhookUrl'] ?? ($this->config['webhooks']['url'] ?? ''));
+        $secret = (string) ($meta['filevoraWebhookSecret'] ?? ($this->config['webhooks']['secret'] ?? ''));
+        if ($url === '' || $secret === '') {
+            return;
+        }
+        $body = Support::json($this->processingSnapshot($fileId, [
+            'principal' => ['id' => $row['owner_id'], 'tenantId' => $row['tenant_id']],
+        ]));
+        $job = $this->job('webhook', $fileId, (string) $row['tenant_id'], [
+            'url' => $url,
+            'secret' => $secret,
+            'event' => $event,
+            'body' => $body,
+        ]);
+        if ($this->config['processing']['mode'] === 'sync') {
+            try {
+                $this->pipeline()->run($job);
+            } catch (\Throwable) {
+                // Webhook delivery is retried by the worker. It does not fail the upload.
+            }
+
+            return;
+        }
+        $this->queue()->push($job['id'], 'webhook', $job['data'], (int) $job['maxAttempts']);
+    }
+
+    /** @param array<string, mixed> $job */
+    public function enqueue(array $job): void
+    {
+        if ($this->config['processing']['mode'] === 'sync' && ($job['data']['type'] ?? '') !== 'webhook') {
+            $this->pipeline()->run($job);
+
+            return;
+        }
+        $this->queue()->push((string) $job['id'], (string) $job['data']['type'], $job['data'], (int) $job['maxAttempts']);
+        if (($this->config['processing']['spawn'] ?? '') === 'on-demand' && $this->config['processing']['mode'] === 'worker') {
+            $this->ensureWorker();
+        }
+    }
+
+    /** @param array<string, mixed> $ctx */
+    private function afterVerified(string $fileId, array $ctx): void
+    {
+        $row = $this->store()->getAsset($fileId);
+        if ($row === null || empty($row['original_object_key'])) {
+            return;
+        }
+        $scan = Scanner::scan($this->config, $this->storage(), (string) $row['original_object_key']);
+        if ($scan !== null) {
+            $meta = json_decode((string) $row['metadata_json'], true);
+            if (!is_array($meta)) {
+                $meta = [];
+            }
+            $meta['filevoraSafetyError'] = $scan;
+            $this->store()->updateAsset($fileId, [
+                'upload_state' => 'expired',
+                'processing_state' => $scan === 'MALWARE_DETECTED' ? 'quarantined' : 'failed',
+                'metadata_json' => Support::json($meta),
+                'updated_at' => Support::nowIso(),
+            ]);
+            $this->maybeDescribe($fileId, true);
+
+            return;
+        }
+        $mime = (string) $row['detected_mime'];
+        $preset = (string) ($row['preset'] ?: $this->config['defaults']['preset']);
+        $this->emitWebhook($fileId, 'upload.completed');
+        if (!Presets::shouldQueue($preset, $mime, $this->config['presets'])) {
+            $this->maybeDescribe($fileId, true);
+
+            return;
+        }
+        $this->store()->updateAsset($fileId, ['processing_state' => 'queued', 'updated_at' => Support::nowIso()]);
+        $job = $this->job('preset', $fileId, (string) $row['tenant_id'], ['preset' => $preset]);
+        $this->enqueue($job);
+    }
+
+    /** @param array<string, mixed> $row @param array<string, mixed> $filters */
+    private function rowMatches(array $row, array $filters, string $tenant): bool
+    {
+        if (($row['tenant_id'] ?? '') !== $tenant || !empty($row['deleted_at']) || ($row['upload_state'] ?? '') !== 'verified') {
+            return false;
+        }
+        $mime = (string) ($row['detected_mime'] ?: $row['declared_mime']);
+        if ($filters['type'] !== []) {
+            $kind = match (Mime::family($mime)) {
+                'image' => 'image',
+                'video' => 'video',
+                'audio' => 'audio',
+                default => 'document',
+            };
+            if (!in_array($kind, $filters['type'], true)) {
+                return false;
+            }
+        }
+        if ($filters['visibility'] !== null && ($row['visibility'] ?? '') !== $filters['visibility']) {
+            return false;
+        }
+        if ($filters['preset'] !== null && ($row['preset'] ?? '') !== $filters['preset']) {
+            return false;
+        }
+        if ($filters['status'] !== null) {
+            $state = $filters['status'] === 'completed' ? 'ready' : $filters['status'];
+            if (($row['processing_state'] ?? '') !== $state) {
+                return false;
+            }
+        }
+        if ($filters['filename'] !== null && !str_contains(strtolower((string) $row['original_name']), strtolower($filters['filename']))) {
+            return false;
+        }
+        if ($filters['sizeMin'] !== null && (int) $row['bytes'] < $filters['sizeMin']) {
+            return false;
+        }
+        if ($filters['sizeMax'] !== null && (int) $row['bytes'] > $filters['sizeMax']) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /** @param array<string, mixed> $ctx @param array<string, mixed> $filters @return list<array<string, mixed>> */
+    private function matching(array $ctx, array $filters): array
+    {
+        $rows = [];
+        foreach ($this->store()->assetsForTenant($this->tenant($ctx)) as $row) {
+            if ($this->rowMatches($row, $filters, $this->tenant($ctx))) {
+                $rows[] = $row;
+            }
+        }
+        $sort = $filters['sort'];
+        $dir = $filters['order'] === 'asc' ? 1 : -1;
+        usort($rows, function ($a, $b) use ($sort, $dir) {
+            $left = $this->sortValue($a, $sort);
+            $right = $this->sortValue($b, $sort);
+            $cmp = $left <=> $right;
+            if ($cmp === 0) {
+                $cmp = $a['id'] <=> $b['id'];
+            }
+
+            return $cmp * $dir;
+        });
+        if ($filters['cursor'] !== null) {
+            $raw = Support::base64UrlDecode($filters['cursor']);
+            $parts = explode("\n", $raw, 2);
+            $cursorValue = $parts[0] ?? '';
+            $cursorId = $parts[1] ?? '';
+            $rows = array_values(array_filter($rows, function ($row) use ($sort, $dir, $cursorValue, $cursorId) {
+                $value = $this->sortValue($row, $sort);
+                if ($dir < 0) {
+                    return $value < $cursorValue || ($value === $cursorValue && $row['id'] < $cursorId);
+                }
+
+                return $value > $cursorValue || ($value === $cursorValue && $row['id'] > $cursorId);
+            }));
+        }
+
+        return $rows;
+    }
+
+    /** @param array<string, mixed> $row */
+    private function sortValue(array $row, string $sort): string
+    {
+        return match ($sort) {
+            'updated' => (string) ($row['updated_at'] ?? ''),
+            'size' => str_pad((string) ($row['bytes'] ?? 0), 20, '0', STR_PAD_LEFT),
+            'filename' => strtolower((string) ($row['original_name'] ?? '')),
+            default => (string) ($row['created_at'] ?? ''),
+        };
+    }
+
+    /** @param array<string, mixed> $filters */
+    private function assertListMode(array $filters): void
+    {
+        $needsStored = $filters['tags'] !== [] || $filters['tagsAll'] !== [] || $filters['tagCategory'] !== null || $filters['q'] !== null || $filters['descriptionStatus'] !== null || $filters['hasDescription'] !== null;
+        if (!$needsStored) {
+            return;
+        }
+        if ($this->config['metadata']['mode'] !== 'stored' || $this->config['gemini']['apiKey'] === '') {
+            throw \Filevora\fail('LIST_QUERY_INVALID', ['message' => 'Description filters require stored mode and FILEVORA_GEMINI_API_KEY.']);
+        }
+    }
+
+    /** @param array<string, mixed> $row */
+    private function record(array $row, bool $detailed): array
+    {
+        $meta = json_decode((string) ($row['metadata_json'] ?? '{}'), true);
+        if (!is_array($meta)) {
+            $meta = [];
+        }
+        unset($meta['filevoraWebhookSecret']);
+        $variants = [];
+        foreach ($this->store()->variants((string) $row['id']) as $variant) {
+            if (($variant['status'] ?? '') !== 'ready') {
+                continue;
+            }
+            $item = [
+                'id' => $variant['id'],
+                'fileId' => $variant['file_id'],
+                'name' => $variant['name'],
+                'recipeId' => $variant['recipe_id'],
+                'recipeVersion' => (int) $variant['recipe_version'],
+                'mimeType' => $variant['mime'],
+                'bytes' => (int) $variant['bytes'],
+                'checksum' => $variant['checksum'],
+                'status' => 'ready',
+                'createdAt' => $variant['created_at'],
+            ];
+            if ($detailed && !empty($variant['width'])) {
+                $item['width'] = (int) $variant['width'];
+                $item['height'] = (int) $variant['height'];
+            }
+            if ($detailed && !empty($variant['duration_ms'])) {
+                $item['durationMs'] = (int) $variant['duration_ms'];
+            }
+            $variants[] = $item;
+        }
+        $record = [
+            'id' => $row['id'],
+            'tenantId' => $row['tenant_id'],
+            'ownerId' => $row['owner_id'],
+            'originalName' => $row['original_name'],
+            'declaredMime' => $row['declared_mime'],
+            'detectedMime' => $row['detected_mime'],
+            'bytes' => (int) $row['bytes'],
+            'checksum' => $row['checksum'],
+            'visibility' => $row['visibility'],
+            'uploadState' => $row['upload_state'],
+            'processingState' => $row['processing_state'],
+            'preset' => $row['preset'],
+            'metadata' => $meta,
+            'pinned' => !empty($row['pinned']),
+            'createdAt' => $row['created_at'],
+            'updatedAt' => $row['updated_at'],
+            'deletedAt' => $row['deleted_at'],
+            'variants' => $variants,
+            'asset' => $this->assetInfo($row, $variants, $detailed),
+        ];
+        if (!empty($row['describe_requested']) || !empty($row['description_status'])) {
+            $record['description'] = [
+                'long' => $row['description_long'] ?? null,
+                'short' => $row['description_short'] ?? null,
+                'status' => $row['description_status'] ?? null,
+                'error' => $row['description_error'] ?? null,
+                'describedAt' => $row['described_at'] ?? null,
+                'model' => $row['description_model'] ?? null,
+                'tags' => $this->store()->tags((string) $row['id']),
+            ];
+        }
+
+        return $record;
+    }
+
+    /** @param array<string, mixed> $row @param list<array<string, mixed>> $variants */
+    private function assetInfo(array $row, array $variants, bool $detailed): array
+    {
+        $mime = (string) ($row['detected_mime'] ?: $row['declared_mime']);
+        $status = match ($row['processing_state'] ?? '') {
+            'queued' => 'queued',
+            'processing', 'retrying' => 'processing',
+            'ready' => 'completed',
+            'partially_ready' => 'partial',
+            'failed', 'deleted' => 'failed',
+            default => 'none',
+        };
+        $versions = [];
+        if (($row['upload_state'] ?? '') === 'verified') {
+            $versions['_original'] = [
+                'version' => '_original',
+                'status' => 'ready',
+                'mime' => $mime,
+                'bytes' => (int) $row['bytes'],
+            ];
+        }
+        foreach ($variants as $variant) {
+            $entry = [
+                'version' => $variant['name'],
+                'status' => 'ready',
+                'mime' => $variant['mimeType'],
+                'bytes' => $variant['bytes'],
+            ];
+            if ($detailed && isset($variant['width'])) {
+                $entry['width'] = $variant['width'];
+                $entry['height'] = $variant['height'];
+            }
+            $versions[$variant['name']] = $entry;
+        }
+
+        return [
+            'assetId' => $row['id'],
+            'kind' => Mime::kind($mime),
+            'processingStatus' => $status,
+            'versions' => $versions,
+            'createdAt' => $row['created_at'],
+            'updatedAt' => $row['updated_at'],
+        ];
+    }
+
+    /** @param array<string, mixed> $row @return array<string, array<string, mixed>> */
+    private function versionTargets(array $row, string $base, int $ttl): array
+    {
+        $targets = [];
+        $public = ($row['visibility'] ?? '') === 'public';
+        $mime = (string) ($row['detected_mime'] ?: $row['declared_mime']);
+        $expires = gmdate('Y-m-d\TH:i:s.000\Z', time() + $ttl);
+        if ($public) {
+            $targets['_original'] = [
+                'url' => $base . '/public/' . rawurlencode((string) $row['id']) . '/_original',
+                'expiresAt' => $expires,
+                'mimeType' => $mime,
+                'bytes' => (int) $row['bytes'],
+            ];
+        } elseif ($this->config['storage']['driver'] === 's3' && !empty($row['original_object_key'])) {
+            $signed = $this->s3()->signDownload((string) $row['original_object_key'], $ttl, Support::safeDownloadName((string) $row['original_name']), $mime);
+            $targets['_original'] = [
+                'url' => $signed['url'],
+                'expiresAt' => $signed['expiresAt'],
+                'mimeType' => $mime,
+                'bytes' => (int) $row['bytes'],
+            ];
+        } else {
+            $signed = $this->signUrl((string) $row['id'], ['version' => '_original', 'expiresIn' => $ttl, 'baseUrl' => $base], [
+                'principal' => ['id' => $row['owner_id'], 'tenantId' => $row['tenant_id']],
+            ]);
+            $targets['_original'] = [
+                'url' => $signed['url'],
+                'expiresAt' => $signed['expiresAt'],
+                'mimeType' => $mime,
+                'bytes' => (int) $row['bytes'],
+            ];
+        }
+        foreach ($this->store()->variants((string) $row['id']) as $variant) {
+            if (($variant['status'] ?? '') !== 'ready') {
+                continue;
+            }
+            if ($public) {
+                $url = $base . '/public/' . rawurlencode((string) $row['id']) . '/' . rawurlencode((string) $variant['name']);
+                $exp = $expires;
+            } else {
+                $signed = $this->signUrl((string) $row['id'], ['version' => $variant['name'], 'expiresIn' => $ttl, 'baseUrl' => $base], [
+                    'principal' => ['id' => $row['owner_id'], 'tenantId' => $row['tenant_id']],
+                ]);
+                $url = $signed['url'];
+                $exp = $signed['expiresAt'];
+            }
+            $targets[$variant['name']] = [
+                'url' => $url,
+                'expiresAt' => $exp,
+                'mimeType' => $variant['mime'],
+                'bytes' => (int) $variant['bytes'],
+                'variantId' => $variant['id'],
+            ];
+            if (!empty($variant['width'])) {
+                $targets[$variant['name']]['width'] = (int) $variant['width'];
+                $targets[$variant['name']]['height'] = (int) $variant['height'];
+            }
+        }
+
+        return $targets;
+    }
+
+    /** @param array{f:string,n:string,exp:int,s:string,d?:string} $claims @param array{start?:int,end?:int}|null $range */
+    private function openClaims(array $claims, ?array $range, bool $skipSalt): array
+    {
+        $row = $this->store()->getAsset($claims['f']);
+        if ($row === null || !empty($row['deleted_at']) || empty($row['original_object_key'])) {
+            throw \Filevora\fail('DELIVERY_NOT_FOUND');
+        }
+        if (!$skipSalt && (string) ($row['url_salt'] ?? '') !== $claims['s']) {
+            throw \Filevora\fail('DELIVERY_REVOKED');
+        }
+        $version = $claims['n'];
+        if ($version === 'original' || $version === '_original') {
+            $key = (string) $row['original_object_key'];
+            $mime = (string) ($row['detected_mime'] ?: $row['declared_mime']);
+            $total = (int) $row['bytes'];
+            $download = $claims['d'] ?? Support::safeDownloadName((string) $row['original_name']);
+        } else {
+            $found = null;
+            foreach ($this->store()->variants($claims['f']) as $variant) {
+                if (($variant['status'] ?? '') === 'ready' && ($variant['name'] === $version || $variant['id'] === $version)) {
+                    $found = $variant;
+                    break;
+                }
+            }
+            if ($found === null) {
+                throw \Filevora\fail('DELIVERY_NOT_FOUND');
+            }
+            $key = (string) $found['storage_key'];
+            $mime = (string) $found['mime'];
+            $total = (int) $found['bytes'];
+            $download = $claims['d'] ?? $version;
+        }
+        $this->store()->updateAsset($claims['f'], ['last_accessed_at' => Support::nowIso()]);
+        $start = $range['start'] ?? null;
+        if ($start !== null) {
+            $end = $range['end'] ?? ($total - 1);
+            if ($start < 0 || $start >= $total || $end < $start || $end >= $total) {
+                throw \Filevora\fail('INVALID_CONFIG', ['message' => 'The requested byte range is outside the object.']);
+            }
+            $body = $this->storage()->getObjectRange($key, $start, $end);
+
+            return [
+                'status' => 206,
+                'mimeType' => $mime,
+                'bytes' => strlen($body),
+                'total' => $total,
+                'start' => $start,
+                'end' => $end,
+                'fileName' => $download,
+                'body' => $body,
+            ];
+        }
+
+        return [
+            'status' => 200,
+            'mimeType' => $mime,
+            'bytes' => $total,
+            'total' => $total,
+            'fileName' => $download,
+            'body' => $this->storage()->getObject($key),
+        ];
+    }
+
+    /** @param array<string, mixed> $session */
+    private function presentSession(array $session): array
+    {
+        $parts = [];
+        foreach ($this->store()->parts((string) $session['id']) as $part) {
+            $parts[] = [
+                'partNumber' => (int) $part['part_number'],
+                'etag' => $part['etag'],
+                'bytes' => (int) $part['bytes'],
+                'checksum' => $part['checksum'],
+                'completedAt' => $part['completed_at'],
+            ];
+        }
+
+        return [
+            'id' => $session['id'],
+            'assetId' => $session['file_id'],
+            'fileId' => $session['file_id'],
+            'tenantId' => $session['tenant_id'],
+            'ownerId' => $session['owner_id'],
+            'status' => $session['status'],
+            'transport' => $session['transport'],
+            'partSize' => (int) $session['part_size'],
+            'declaredBytes' => (int) $session['declared_bytes'],
+            'partCount' => (int) $session['part_count'],
+            'expiresAt' => $session['expires_at'],
+            'receivedParts' => $parts,
+        ];
+    }
+
+    /** @param array<string, mixed> $ctx @return array<string, mixed> */
+    private function requireSession(string $sessionId, array $ctx, bool $open): array
+    {
+        $session = $this->store()->sessionById($sessionId);
+        if ($session === null || ($session['tenant_id'] ?? '') !== $this->tenant($ctx) || ($session['owner_id'] ?? '') !== (string) $ctx['principal']['id']) {
+            throw \Filevora\fail('NOT_FOUND');
+        }
+        if (!$open) {
+            return $session;
+        }
+        if (in_array($session['status'], ['aborted', 'expired'], true)) {
+            throw \Filevora\fail('UPLOAD_SESSION_EXPIRED');
+        }
+        if (strtotime((string) $session['expires_at']) !== false && strtotime((string) $session['expires_at']) <= time()) {
+            $session['status'] = 'expired';
+            $this->store()->saveSession($session);
+            throw \Filevora\fail('UPLOAD_SESSION_EXPIRED');
+        }
+
+        return $session;
+    }
+
+    /** @param array<string, mixed> $ctx @return array<string, mixed> */
+    private function requireAsset(string $fileId, array $ctx): array
+    {
+        $row = $this->store()->getAsset($fileId);
+        if ($row === null || ($row['tenant_id'] ?? '') !== $this->tenant($ctx) || !empty($row['deleted_at']) || ($row['upload_state'] ?? '') === 'aborted') {
+            throw \Filevora\fail('ASSET_NOT_FOUND');
+        }
+
+        return $row;
+    }
+
+    /** @param array<string, mixed> $input */
+    private function assertUploadFields(array $input): void
+    {
+        if (!isset($input['filename'], $input['mimeType'], $input['bytes']) || !is_numeric($input['bytes'])) {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'filename, mimeType, and bytes are required.']);
+        }
+    }
+
+    private function normalizeChecksum(mixed $checksum): ?string
+    {
+        if ($checksum === null || $checksum === '') {
+            return null;
+        }
+        if (!is_string($checksum) || !preg_match('/^[a-f0-9]{64}$/i', $checksum)) {
+            throw \Filevora\fail('CHECKSUM_MISMATCH', ['message' => 'checksum must be a SHA-256 hex digest.']);
+        }
+
+        return strtolower($checksum);
+    }
+
+    /** @param array<string, mixed> $input */
+    private function metadataWithWebhook(array $input): string
+    {
+        $meta = [];
+        if (isset($input['metadata'])) {
+            $decoded = json_decode(Support::metadataObject($input['metadata']), true);
+            if (is_array($decoded)) {
+                $meta = $decoded;
+            }
+        }
+        if (isset($input['webhook']) && is_array($input['webhook'])) {
+            $url = (string) ($input['webhook']['url'] ?? '');
+            $secret = (string) ($input['webhook']['secret'] ?? ($this->config['webhooks']['secret'] ?? ''));
+            if ($url === '' || $secret === '') {
+                throw \Filevora\fail('WEBHOOK_REJECTED');
+            }
+            Webhook::assertTarget($url, $this->config);
+            $meta['filevoraWebhookUrl'] = $url;
+            $meta['filevoraWebhookSecret'] = $secret;
+        }
+
+        return Support::json($meta);
+    }
+
+    private function visibility(mixed $value): string
+    {
+        if ($value === 'public') {
+            if (!$this->config['defaults']['allowPublicFiles']) {
+                throw \Filevora\fail('FORBIDDEN', ['message' => 'Public files are disabled.']);
+            }
+
+            return 'public';
+        }
+
+        return 'private';
+    }
+
+    private function describeIntent(mixed $flag): bool
+    {
+        $wanted = $flag === true || ($flag === null && $this->config['gemini']['describeAssets'] === true);
+        if ($flag === false || !$wanted) {
+            return false;
+        }
+        if ($this->config['metadata']['mode'] !== 'stored') {
+            throw \Filevora\fail('DESCRIPTION_REQUIRES_DATABASE');
+        }
+        if ($this->config['gemini']['apiKey'] === '') {
+            throw \Filevora\fail('DESCRIPTION_NOT_CONFIGURED');
+        }
+
+        return true;
+    }
+
+    private function markDescribePending(string $fileId): void
+    {
+        $this->store()->updateAsset($fileId, [
+            'describe_requested' => 1,
+            'description_status' => 'pending',
+            'description_error' => null,
+        ]);
+    }
+
+    /** @param array<string, mixed> $ctx */
+    private function assertQuota(array $ctx, int $bytes): void
+    {
+        $quota = (int) ($this->config['defaults']['tenantQuotaBytes'] ?? 0);
+        if ($quota <= 0) {
+            return;
+        }
+        if ($this->store()->sumBytes($this->tenant($ctx)) + $bytes > $quota) {
+            throw \Filevora\fail('QUOTA_EXCEEDED');
+        }
+    }
+
+    private function resolveDetected(string $prefix, string $declared): string
+    {
+        $detected = Mime::sniff($prefix);
+        if ($detected === null && $declared === 'text/csv' && !str_contains($prefix, "\0")) {
+            $detected = 'text/csv';
+        }
+        if ($detected === null) {
+            throw \Filevora\fail('UNSUPPORTED_MIME');
+        }
+        if (!Mime::compatible($declared, $detected)) {
+            throw \Filevora\fail('MIME_MISMATCH', ['context' => ['declared' => $declared, 'detected' => $detected]]);
+        }
+        if (!Mime::allowed($detected, $this->config['defaults']['allowedMimeTypes'])) {
+            throw \Filevora\fail('UNSUPPORTED_MIME');
+        }
+
+        return $detected;
+    }
+
+    private function assertDetectedSize(int $bytes, string $mime): void
+    {
+        $max = Mime::maxBytes($mime, $this->config['safety']['typeMaxBytes'], (int) $this->config['defaults']['maxFileBytes']);
+        if ($bytes > $max) {
+            throw \Filevora\fail('FILE_TOO_LARGE');
+        }
+    }
+
+    /** @param array<string, mixed> $session */
+    private function expectedPartBytes(array $session, int $partNumber): int
+    {
+        $partSize = (int) $session['part_size'];
+        $count = (int) $session['part_count'];
+        if ($partNumber < $count) {
+            return $partSize;
+        }
+
+        return (int) $session['declared_bytes'] - $partSize * ($count - 1);
+    }
+
+    /** @return array<string, mixed> */
+    private function newAsset(string $id, string $tenant, string $owner, string $filename, string $mime, int $bytes, string $visibility, string $preset, string $metadata, string $now): array
+    {
+        return [
+            'id' => $id,
+            'tenant_id' => $tenant,
+            'owner_id' => $owner,
+            'original_name' => $filename,
+            'declared_mime' => $mime,
+            'detected_mime' => null,
+            'bytes' => $bytes,
+            'checksum' => null,
+            'original_object_key' => null,
+            'visibility' => $visibility,
+            'upload_state' => 'authorized',
+            'processing_state' => 'none',
+            'preset' => $preset,
+            'metadata_json' => $metadata,
+            'pinned' => 0,
+            'created_at' => $now,
+            'updated_at' => $now,
+            'deleted_at' => null,
+            'url_salt' => Support::base64Url(random_bytes(16)),
+            'describe_requested' => 0,
+        ];
+    }
+
+    /** @param array<string, mixed> $payload @return array<string, mixed> */
+    private function job(string $type, string $fileId, string $tenantId, array $payload, ?int $maxAttempts = null): array
+    {
+        $sync = $this->config['processing']['mode'] === 'sync';
+        $id = $sync ? 'inline_' . $fileId . '_' . $type : ($type === 'preset' ? 'preset_' . $fileId : Support::createId('job'));
+
+        return [
+            'id' => $id,
+            'maxAttempts' => $maxAttempts ?? (int) $this->config['queue']['maxAttempts'],
+            'data' => [
+                'fileId' => $fileId,
+                'tenantId' => $tenantId,
+                'type' => $type,
+                'payload' => $payload,
+                'schemaVersion' => Support::JOB_SCHEMA_VERSION,
+            ],
+        ];
+    }
+
+    /** @param array<string, mixed> $job */
+    private function presentJob(array $job, string $state): array
+    {
+        $error = $job['error'] ?? null;
+        $code = null;
+        $message = null;
+        if (is_string($error) && str_contains($error, ': ')) {
+            [$code, $message] = explode(': ', $error, 2);
+        } elseif (is_string($error)) {
+            $code = 'FFMPEG_FAILED';
+            $message = $error;
+        }
+
+        return [
+            'id' => $job['id'],
+            'fileId' => $job['data']['fileId'] ?? '',
+            'tenantId' => $job['data']['tenantId'] ?? '',
+            'type' => $job['data']['type'] ?? $job['type'] ?? '',
+            'state' => $state,
+            'attempts' => (int) ($job['attempts'] ?? 0),
+            'maxAttempts' => (int) ($job['maxAttempts'] ?? $this->config['queue']['maxAttempts']),
+            'schemaVersion' => Support::JOB_SCHEMA_VERSION,
+            'errorCode' => $code,
+            'errorMessage' => $message,
+            'result' => $job['result'] ?? null,
+            'createdAt' => $job['createdAt'] ?? Support::nowIso(),
+            'updatedAt' => $job['updatedAt'] ?? Support::nowIso(),
+            'runAfter' => isset($job['runAfter']) ? gmdate('Y-m-d\TH:i:s.000\Z', (int) $job['runAfter']) : Support::nowIso(),
+        ];
+    }
+
+    /** @param array<string, mixed> $ctx */
+    private function tenant(array $ctx): string
+    {
+        return (string) $ctx['principal']['tenantId'];
+    }
+
+    private function s3(): S3Storage
+    {
+        $storage = $this->storage();
+        if (!$storage instanceof S3Storage) {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'Direct upload needs S3 storage. Set storage.driver to s3 or FILES_S3_BUCKET.']);
+        }
+
+        return $storage;
+    }
+}

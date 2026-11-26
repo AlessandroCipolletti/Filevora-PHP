@@ -1,0 +1,22 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+$roots = [
+    __DIR__ . '/../vendor/autoload.php',
+    __DIR__ . '/../../../autoload.php',
+];
+$loaded = false;
+foreach ($roots as $root) {
+    if (is_file($root)) {
+        require $root;
+        $loaded = true;
+        break;
+    }
+}
+if (!$loaded) {
+    require __DIR__ . '/../src/autoload.php';
+}
+
+exit(\Filevora\Cli\Application::main($argv));

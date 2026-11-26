@@ -1,0 +1,44 @@
+{
+  "name": "filevora/filevora",
+  "description": "Headless PHP SDK for resumable uploads, private storage, background derivatives, and short-lived delivery. PHP port of Filevora.",
+  "type": "library",
+  "license": "MIT",
+  "version": "0.1.0",
+  "require": {
+    "php": ">=8.2",
+    "ext-ctype": "*",
+    "ext-hash": "*",
+    "ext-json": "*",
+    "ext-mbstring": "*"
+  },
+  "suggest": {
+    "ext-curl": "S3, remote import, Gemini, and webhooks",
+    "ext-gd": "Image derivatives (WebP). Imagick is used when it is installed",
+    "ext-imagick": "Higher-fidelity image derivatives",
+    "ext-pdo": "Stored metadata for SQLite, PostgreSQL, and MySQL",
+    "ext-pdo_mysql": "MySQL and MariaDB stored mode",
+    "ext-pdo_pgsql": "PostgreSQL stored mode",
+    "ext-pdo_sqlite": "SQLite stored mode",
+    "ext-zip": "XLSX row counts and normalization",
+    "ext-zlib": "PNG metadata stripping"
+  },
+  "autoload": {
+    "psr-4": {
+      "Filevora\\": "src/"
+    },
+    "files": [
+      "src/functions.php"
+    ]
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "Filevora\\Tests\\": "tests/"
+    }
+  },
+  "bin": [
+    "bin/filevora"
+  ],
+  "scripts": {
+    "test": "php tests/run.php"
+  }
+}

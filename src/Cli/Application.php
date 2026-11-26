@@ -1,0 +1,323 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Filevora\Cli;
+
+use Filevora\Config\Config;
+use Filevora\Errors\Catalog;
+use Filevora\Errors\FileSdkError;
+use Filevora\Http\Handler;
+use Filevora\Support;
+
+final class Application
+{
+    /** @param list<string> $argv */
+    public static function main(array $argv): int
+    {
+        $args = array_slice($argv, 1);
+        $json = in_array('--json', $args, true);
+        $args = array_values(array_filter($args, static fn ($arg) => $arg !== '--json'));
+        $command = $args[0] ?? '--help';
+        try {
+            return match ($command) {
+                '--help', '-h', 'help' => self::help(),
+                '--version', '-v' => self::version(),
+                'capabilities', 'manifest' => self::manifest($json || $command === 'capabilities'),
+                'config' => self::config($args, $json),
+                'doctor' => self::doctor($json),
+                'migrate' => self::migrate($json),
+                'cleanup' => self::cleanup($args, $json),
+                'init' => self::init($args, $json),
+                'worker' => self::worker($args),
+                'mcp' => self::mcp(),
+                default => self::unknown(),
+            };
+        } catch (FileSdkError $error) {
+            fwrite(STDERR, Support::json($error->jsonSerialize()) . "\n");
+
+            return 1;
+        } catch (\Throwable $error) {
+            fwrite(STDERR, $error->getMessage() . "\n");
+
+            return 1;
+        }
+    }
+
+    private static function help(): int
+    {
+        $text = <<<TXT
+filevora
+
+  capabilities --json
+  manifest --json
+  config validate --json
+  doctor --json
+  mcp
+  migrate
+  cleanup [--dry-run] [--json] [--tenant id]
+  init [--framework plain|laravel|symfony] [--mode lite|stored] [--dry-run] [--json]
+  init --profile local-s3
+  worker
+  --help
+  --version
+
+TXT;
+        fwrite(STDOUT, $text);
+
+        return 0;
+    }
+
+    private static function version(): int
+    {
+        fwrite(STDOUT, Support::VERSION . "\n");
+
+        return 0;
+    }
+
+    private static function manifest(bool $pretty): int
+    {
+        $document = [
+            'name' => 'filevora',
+            'version' => Support::VERSION,
+            'language' => 'php',
+            'routes' => Handler::routes(),
+            'errors' => array_keys(Catalog::CODES),
+            'presets' => \Filevora\Presets\Presets::BUILT_IN_NAMES,
+        ];
+        fwrite(STDOUT, json_encode($document, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+
+        return 0;
+    }
+
+    /** @param list<string> $args */
+    private static function config(array $args, bool $json): int
+    {
+        if (($args[1] ?? '') !== 'validate') {
+            fwrite(STDERR, "Unknown command. Run filevora --help.\n");
+
+            return 2;
+        }
+        $options = [];
+        $index = array_search('--config', $args, true);
+        if ($index !== false && isset($args[$index + 1])) {
+            $decoded = json_decode((string) file_get_contents($args[$index + 1]), true);
+            if (is_array($decoded)) {
+                $options = $decoded;
+            }
+        }
+        $resolved = Config::resolve($options, Support::processEnv());
+        fwrite(STDOUT, json_encode(Support::redactValue($resolved), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+
+        return 0;
+    }
+
+    private static function doctor(bool $json): int
+    {
+        $files = \Filevora\createFiles();
+        $report = $files->doctor();
+        fwrite(STDOUT, json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+        $files->close();
+
+        return $report['ok'] ? 0 : 1;
+    }
+
+    private static function migrate(bool $json): int
+    {
+        $files = \Filevora\createFiles();
+        $result = $files->migrate();
+        fwrite(STDOUT, Support::json($result) . "\n");
+        $files->close();
+
+        return 0;
+    }
+
+    /** @param list<string> $args */
+    private static function cleanup(array $args, bool $json): int
+    {
+        $dry = in_array('--dry-run', $args, true);
+        $tenant = 'tenant';
+        $index = array_search('--tenant', $args, true);
+        if ($index !== false && isset($args[$index + 1])) {
+            $tenant = $args[$index + 1];
+        }
+        $files = \Filevora\createFiles();
+        $report = $files->retentionSweep(['dryRun' => $dry], ['principal' => ['id' => 'cli', 'tenantId' => $tenant]]);
+        fwrite(STDOUT, json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+        $files->close();
+
+        return 0;
+    }
+
+    /** @param list<string> $args */
+    private static function init(array $args, bool $json): int
+    {
+        $dir = '.';
+        $framework = 'plain';
+        $mode = 'lite';
+        $dry = in_array('--dry-run', $args, true);
+        $force = in_array('--force', $args, true);
+        $profile = null;
+        $database = '';
+        for ($i = 1; $i < count($args); $i++) {
+            $value = $args[$i + 1] ?? '';
+            if ($args[$i] === '--dir') {
+                $dir = $value;
+            }
+            if ($args[$i] === '--framework') {
+                $framework = $value;
+            }
+            if ($args[$i] === '--mode') {
+                $mode = $value === 'stored' ? 'stored' : 'lite';
+            }
+            if ($args[$i] === '--profile') {
+                $profile = $value;
+            }
+            if ($args[$i] === '--database-url') {
+                $database = $value;
+            }
+        }
+        if ($profile !== null && $profile !== 'local-s3') {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'init --profile supports local-s3.']);
+        }
+        $target = rtrim($dir, '/') . ($profile === 'local-s3' ? '/docker-compose.yml' : '/filevora.php');
+        if (is_file($target) && !$force && !$dry) {
+            fwrite(STDERR, "INIT_EXISTS " . $target . "\n");
+
+            return 1;
+        }
+        if ($profile === 'local-s3') {
+            $body = <<<YML
+services:
+  minio:
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: filevora
+      MINIO_ROOT_PASSWORD: filevora-secret
+YML;
+        } else {
+            $env = $mode === 'stored'
+                ? "FILEVORA_DATABASE_URL=" . ($database !== '' ? $database : 'sqlite://./.files/filevora.sqlite')
+                : '# Omit FILEVORA_DATABASE_URL for lite mode';
+            $body = <<<PHP
+<?php
+
+require __DIR__ . '/vendor/autoload.php';
+
+use function Filevora\createFiles;
+use function Filevora\Http\createFilesHandler;
+
+\$files = createFiles();
+\$handler = createFilesHandler([
+    'files' => \$files,
+    'basePath' => '/api/files',
+    'health' => true,
+    'authenticate' => static function (\$request) {
+        \$id = \$request->header('x-user');
+        \$tenantId = \$request->header('x-tenant');
+        if (!\$id || !\$tenantId) {
+            return null;
+        }
+        return ['id' => \$id, 'tenantId' => \$tenantId];
+    },
+    'authorize' => static fn () => true,
+    'policy' => static fn () => [],
+]);
+\$handler->serve(\\Filevora\\Http\\Request::fromGlobals());
+
+PHP;
+            $envFile = rtrim($dir, '/') . '/filevora.env.example';
+            $envBody = "FILES_STORAGE_ROOT=./.files/objects\nFILES_DEFAULT_PRESET=web-optimized\n{$env}\n";
+            if (!$dry) {
+                if (!is_dir($dir)) {
+                    mkdir($dir, 0700, true);
+                }
+                file_put_contents($envFile, $envBody);
+            }
+        }
+        if (!$dry) {
+            if (!is_dir($dir)) {
+                mkdir($dir, 0700, true);
+            }
+            file_put_contents($target, $body . ($profile === 'local-s3' ? "\n" : ''));
+        }
+        $payload = ['wrote' => $dry ? [] : [$target], 'framework' => $framework, 'mode' => $mode, 'dryRun' => $dry];
+        fwrite(STDOUT, json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+
+        return 0;
+    }
+
+    /** @param list<string> $args */
+    private static function worker(array $args): int
+    {
+        if (in_array('--help', $args, true)) {
+            fwrite(STDOUT, "filevora worker\n");
+
+            return 0;
+        }
+        $files = \Filevora\createFiles();
+        $queue = $files->queue();
+        $pipeline = $files->pipeline();
+        fwrite(STDOUT, "filevora worker listening\n");
+        while (true) {
+            $job = $queue->reserve();
+            if ($job === null) {
+                usleep(200_000);
+                continue;
+            }
+            try {
+                $result = $pipeline->run($job);
+                $queue->ack($job, $result);
+            } catch (FileSdkError $error) {
+                $queue->fail($job, $error->code . ': ' . $error->getMessage(), $error->retryable);
+            } catch (\Throwable $error) {
+                $queue->fail($job, $error->getMessage(), false);
+            }
+        }
+    }
+
+    private static function mcp(): int
+    {
+        while (($line = fgets(STDIN)) !== false) {
+            $message = json_decode($line, true);
+            if (!is_array($message)) {
+                continue;
+            }
+            $id = $message['id'] ?? null;
+            $method = (string) ($message['method'] ?? '');
+            $result = match ($method) {
+                'initialize' => ['protocolVersion' => '2024-11-05', 'capabilities' => ['tools' => (object) []], 'serverInfo' => ['name' => 'filevora', 'version' => Support::VERSION]],
+                'tools/list' => ['tools' => [
+                    ['name' => 'manifest_lookup', 'description' => 'Return the Filevora capability manifest.'],
+                    ['name' => 'validate_config', 'description' => 'Resolve and redact configuration.'],
+                    ['name' => 'doctor', 'description' => 'Run health checks.'],
+                ]],
+                'tools/call' => self::mcpCall($message['params']['name'] ?? ''),
+                default => ['ok' => true],
+            };
+            fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $id, 'result' => $result]) . "\n");
+        }
+
+        return 0;
+    }
+
+    private static function mcpCall(string $name): array
+    {
+        return match ($name) {
+            'validate_config' => ['content' => [['type' => 'text', 'text' => json_encode(Support::redactValue(Config::resolve([], Support::processEnv())))]]],
+            'doctor' => ['content' => [['type' => 'text', 'text' => json_encode(\Filevora\createFiles()->doctor())]]],
+            default => ['content' => [['type' => 'text', 'text' => json_encode(['version' => Support::VERSION, 'errors' => array_keys(Catalog::CODES)])]]],
+        };
+    }
+
+    private static function unknown(): int
+    {
+        fwrite(STDERR, "Unknown command. Run filevora --help.\n");
+
+        return 2;
+    }
+}
