@@ -3,7 +3,6 @@
   "description": "Headless PHP SDK for resumable uploads, private storage, background derivatives, and short-lived delivery. PHP port of Filevora.",
   "type": "library",
   "license": "MIT",
-  "version": "0.1.0",
   "require": {
     "php": ">=8.2",
     "ext-ctype": "*",
@@ -58,7 +57,9 @@
     ],
     "docker:test": "docker compose run --rm --build tests",
     "docker:check": "docker compose run --rm --build tests composer check",
-    "docker:down": "docker compose down -v"
+    "docker:down": "docker compose down -v",
+    "release": "@php scripts/release.php",
+    "release:dry": "@php scripts/release.php --dry-run"
   },
   "require-dev": {
     "phpunit/phpunit": "^11.5",

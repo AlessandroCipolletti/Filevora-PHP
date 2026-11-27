@@ -21,6 +21,7 @@ Start at [AGENTS.md](../../AGENTS.md). Then open one file below. Do not treat th
 | S3 direct upload | [direct-upload.md](direct-upload.md) | `FileService::createDirectUpload` |
 | Retention | [retention.md](retention.md) | [src/Retention/Cleanup.php](../../src/Retention/Cleanup.php) |
 | Doctor | [doctor.md](doctor.md) | [src/Diagnostics/Doctor.php](../../src/Diagnostics/Doctor.php) |
+| Release to Packagist | [../releasing.md](../releasing.md) | [scripts/release.php](../../scripts/release.php) |
 | Tests | [testing.md](testing.md) | [src/Testing/TestFiles.php](../../src/Testing/TestFiles.php) |
 | `init` and frameworks | [init.md](init.md), [frameworks.md](frameworks.md) | [src/Cli/Application.php](../../src/Cli/Application.php) |
 | CLI manifest and MCP | [manifest.md](manifest.md) | `filevora capabilities --json` |

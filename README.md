@@ -230,6 +230,10 @@ composer test           # lite fallback on the host: only PHP needed, DB/Redis t
 
 The suite is PHPUnit (`tests/Unit`, `tests/Feature`). In Docker every test runs against PostgreSQL in stored mode with the Redis queue. On the host it uses a temporary directory, lite mode, and synchronous processing. See [docs/agents/testing.md](docs/agents/testing.md).
 
+## Releasing
+
+Maintainers publish with `composer release -- patch|minor|major|<version>` (rehearse with `composer release:dry`). PHP packages go to Packagist, not npm: a release is a `vX.Y.Z` git tag. See [docs/releasing.md](docs/releasing.md).
+
 ## Differences from the TypeScript package
 
 The agent contract for those differences is [docs/agents/gaps.md](docs/agents/gaps.md). The short version:

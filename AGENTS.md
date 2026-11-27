@@ -20,6 +20,7 @@ composer test                 # PHPUnit: tests/Unit and tests/Feature
 composer stan                 # PHPStan level 5 over src/
 composer cs                   # php-cs-fixer dry run (@PSR12 and project rules)
 composer check                # cs + stan + test. Run this before you say a change works
+composer release:dry -- patch # release rehearsal. Maintainers only: see docs/releasing.md
 php bin/filevora --help
 php bin/filevora --version
 php bin/filevora doctor --json
@@ -82,6 +83,7 @@ Storage methods that return bytes return PSR-7 streams: `openRead($key)` and `op
 | [tests/](tests) | PHPUnit suites (`tests/Unit`, `tests/Feature`) and `TestCase` |
 | [phpunit.xml.dist](phpunit.xml.dist) | PHPUnit configuration |
 | [.php-cs-fixer.dist.php](.php-cs-fixer.dist.php) | Code style rules |
+| [scripts/release.php](scripts/release.php) | `composer release`: checks, version bump, tag, push, Packagist. Never run it unless the user asked for a release |
 | [.github/workflows/ci.yml](.github/workflows/ci.yml) | CI matrix PHP 8.2 to 8.5: cs, stan, test |
 | [docs/agents/](docs/agents/README.md) | Task docs |
 
