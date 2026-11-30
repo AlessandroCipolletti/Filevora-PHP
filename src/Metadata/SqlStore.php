@@ -422,10 +422,29 @@ final class SqlStore implements Store
     public function putEmbedding(array $row): void
     {
         $this->exec('DELETE FROM filevora_asset_embeddings WHERE asset_id = ?', [$row['asset_id']]);
-        $this->exec(
+        $statement = $this->pdo->prepare(
             'INSERT INTO filevora_asset_embeddings (asset_id, tenant_id, model, dimensions, embedding, source, content_hash, embedded_at) VALUES (?,?,?,?,?,?,?,?)',
-            [$row['asset_id'], $row['tenant_id'], $row['model'], $row['dimensions'], $row['embedding'], $row['source'], $row['content_hash'], $row['embedded_at']],
         );
+        // The packed vector is binary. Bound as text, PostgreSQL rejects it for a BYTEA column.
+        $blob = fopen('php://memory', 'r+');
+        if ($blob === false) {
+            throw \Filevora\fail('STORAGE_UNAVAILABLE');
+        }
+        fwrite($blob, (string) $row['embedding']);
+        rewind($blob);
+        $statement->bindValue(1, $row['asset_id']);
+        $statement->bindValue(2, $row['tenant_id']);
+        $statement->bindValue(3, $row['model']);
+        $statement->bindValue(4, $row['dimensions'], \PDO::PARAM_INT);
+        $statement->bindValue(5, $blob, \PDO::PARAM_LOB);
+        $statement->bindValue(6, $row['source']);
+        $statement->bindValue(7, $row['content_hash']);
+        $statement->bindValue(8, $row['embedded_at']);
+        try {
+            $statement->execute();
+        } finally {
+            fclose($blob);
+        }
     }
 
     public function deleteEmbedding(string $assetId): void
@@ -443,7 +462,16 @@ final class SqlStore implements Store
         }
         $sql .= ' ORDER BY asset_id ASC LIMIT ' . (int) $limit;
 
-        return $this->all($sql, $params);
+        $rows = $this->all($sql, $params);
+        foreach ($rows as &$row) {
+            // pdo_pgsql returns BYTEA as a stream. Callers expect the packed bytes.
+            if (isset($row['embedding']) && is_resource($row['embedding'])) {
+                $row['embedding'] = (string) stream_get_contents($row['embedding']);
+            }
+        }
+        unset($row);
+
+        return $rows;
     }
 
     public function close(): void

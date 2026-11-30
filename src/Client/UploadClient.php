@@ -65,8 +65,9 @@ final class UploadClient
     }
 
     /**
-     * Streams Server-Sent Events from `GET /files/{fileId}/progress` until a
-     * terminal event arrives or the stream closes.
+     * Streams Server-Sent Events from `GET /files/{fileId}/progress` until the
+     * last event arrives (processing is terminal and, when a description was requested, the
+     * description is terminal too) or the stream closes.
      *
      * @param callable(array<string, mixed>): void $onEvent
      */
@@ -102,7 +103,7 @@ final class UploadClient
                     $decoded = json_decode($payload, true);
                     if (is_array($decoded)) {
                         $onEvent($decoded);
-                        if (!empty($decoded['terminal'])) {
+                        if (\Filevora\Progress\Snapshot::isFinal($decoded)) {
                             $done = true;
 
                             return 0;

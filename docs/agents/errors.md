@@ -42,6 +42,7 @@ Do not invent a code. The catalog is [src/Errors/Catalog.php](../../src/Errors/C
 | `UNSAFE_PRODUCTION_CONFIG` | 500 | config | no | Production filesystem or SQLite without the single-host acknowledgement |
 | `RETENTION_POLICY_UNSAFE` | 400 | config | no | Retention on without an age or unused rule |
 | `LIST_QUERY_INVALID` | 400 | config | no | Bad list parameter, or description filters without stored mode and a Gemini key |
+| `DESCRIPTION_FAILED` | 500 | processing | no | Progress and webhook `description.errorCode` when a description ends `failed`. Never thrown. The asset stays `ready` |
 | `DESCRIPTION_NOT_CONFIGURED` | 422 | config | no | No `FILEVORA_GEMINI_API_KEY` |
 | `DESCRIPTION_REQUIRES_DATABASE` | 422 | config | no | Descriptions or semantic search in lite mode |
 | `SEMANTIC_SEARCH_QUERY_INVALID` | 400 | config | no | Bad search field |

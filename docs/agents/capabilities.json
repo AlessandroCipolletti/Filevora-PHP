@@ -45,6 +45,8 @@
     "list-asset-ids": "tested",
     "semantic-search": "partial",
     "gemini-descriptions": "implemented",
+    "description-automation": "tested",
+    "description-progress": "tested",
     "webhooks": "tested",
     "error-explainer": "tested",
     "retention": "partial",

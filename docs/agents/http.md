@@ -99,7 +99,7 @@ Paths are after `basePath`. `:params` are one path segment.
 
 `GET /files/:fileId/progress` verifies asset access upfront (so `404` and `403` remain standard JSON errors), then negotiates content type:
 
-- Browser `EventSource`, `Accept: text/event-stream`, `*/*`, or omitted `Accept`: responds `200 text/event-stream; charset=utf-8` with `cache-control: no-store` and `x-accel-buffering: no`, streaming `data: {...}\n\n` frames from `SseStream` until `phase` is `completed` or `failed`. `Emitter` drains output buffers and flushes every frame immediately.
+- Browser `EventSource`, `Accept: text/event-stream`, `*/*`, or omitted `Accept`: responds `200 text/event-stream; charset=utf-8` with `cache-control: no-store` and `x-accel-buffering: no`, streaming `data: {...}\n\n` frames from `SseStream` until processing is over and, when the asset requested a description, until `description.terminal` is true. A snapshot has an optional `description` block (`status`, `terminal`, and `errorCode` on failure) only for assets that requested a description. See [descriptions.md](descriptions.md). `Emitter` drains output buffers and flushes every frame immediately.
 - `Accept: application/json` (without `text/event-stream`) or `?format=json`: responds `200 application/json` with a single `processingSnapshot`. See [gaps.md](gaps.md) for PHP-FPM concurrency considerations.
 
 Specific paths are matched before `/files/:fileId`, so `/files/batch` is not captured as an id.

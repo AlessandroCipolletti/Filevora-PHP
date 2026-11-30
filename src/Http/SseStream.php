@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Filevora\Http;
 
+use Filevora\Progress\Snapshot;
 use Filevora\Support;
 use Psr\Http\Message\StreamInterface;
 
@@ -167,7 +168,7 @@ final class SseStream implements StreamInterface
             }
             $snapshot = $this->events->current();
             $this->buffer .= 'data: ' . Support::json($snapshot) . "\n\n";
-            if (!empty($snapshot['terminal'])) {
+            if (Snapshot::isFinal($snapshot)) {
                 $this->finished = true;
             }
         } catch (\Throwable $error) {

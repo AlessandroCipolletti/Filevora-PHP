@@ -64,7 +64,7 @@ final class Pipeline
             if (!in_array($job->type, ['webhook', 'retention', 'describe'], true)) {
                 $this->files->markFailed($job->fileId, $error);
             }
-            if ($job->type === 'describe') {
+            if ($job->type === 'describe' && !$this->descriptionWillRetry($job, $error)) {
                 $this->files->markDescriptionFailed($job->fileId, $error);
             }
 
@@ -77,6 +77,20 @@ final class Pipeline
             $this->currentJob = null;
             $this->cleanup();
         }
+    }
+
+    /**
+     * A retryable failure with attempts left leaves the description `pending`, so clients never see
+     * `failed` for a description that then succeeds. The worker retries under the same rule as
+     * Queue::fail(). Sync mode never retries.
+     */
+    private function descriptionWillRetry(Job $job, \Throwable $error): bool
+    {
+        if (($this->files->config['processing']['mode'] ?? '') === 'sync') {
+            return false;
+        }
+
+        return $error instanceof \Filevora\Errors\FileSdkError && $error->retryable && $job->attempts < $job->maxAttempts;
     }
 
     private function preset(Job $job): array
@@ -96,9 +110,7 @@ final class Pipeline
             : $this->named($fileId, $tenant, $preset, $mime, $key);
         $this->files->store()->updateAsset($fileId, ['processing_state' => 'ready', 'updated_at' => Support::nowIso()]);
         $this->files->emitWebhook($fileId, 'processing.completed');
-        if (!in_array('optimized', $names, true)) {
-            $this->files->maybeDescribe($fileId, true);
-        }
+        $this->files->maybeDescribe($fileId, true);
 
         return ['variants' => $names, 'processingState' => 'ready'];
     }
@@ -324,6 +336,7 @@ final class Pipeline
             $this->markOriginal($fileId, $key, $stored, 'video/mp4', 'ready', true);
         }
         $this->files->emitWebhook($fileId, 'transform.completed');
+        $this->files->maybeDescribe($fileId, true);
 
         return ['variants' => ['_original'], 'processingState' => 'ready'];
     }
@@ -416,6 +429,7 @@ final class Pipeline
         $stored = $this->files->storage()->putObjectFile($key, $dest, 'application/pdf');
         $this->markOriginal($fileId, $key, $stored, 'application/pdf', 'ready', true);
         $this->files->emitWebhook($fileId, 'processing.completed');
+        $this->files->maybeDescribe($fileId, true);
 
         return ['assetId' => $fileId, 'processingState' => 'ready'];
     }
@@ -444,6 +458,9 @@ final class Pipeline
         }
         $this->files->store()->updateAsset($job->fileId, ['processing_state' => 'ready', 'updated_at' => Support::nowIso()]);
         $this->files->emitWebhook($job->fileId, 'processing.completed');
+        foreach ($ids as $outputId) {
+            $this->files->maybeDescribe($outputId, true);
+        }
 
         return ['assetIds' => $ids, 'processingState' => 'ready'];
     }

@@ -40,6 +40,8 @@ The lite profile uses lite metadata and the filesystem queue. Redis tests start 
 | `tests/Feature/FfmpegEncodingTest.php` | Live FFmpeg `-progress pipe:1` streaming via portable stub binary + real `ffmpeg`/`ffprobe` multi-version video (`thumbnail`, `optimized`, `hd`) and audio (`waveform`, `waveform-json`) encoding |
 | `tests/Feature/WebhookTest.php` | Signed delivery, retryable 5xx, rejected 4xx, transport failure, with a fake PSR-18 client |
 | `tests/Unit/ExplainAndWebhookSignatureTest.php` | `explainError` (code never changes, failing explainer ignored) and `verifyWebhookSignature` (tampering, wrong secret, stale timestamp) |
+| `tests/Feature/DescriptionAutomationTest.php` | Automatic descriptions on every processing path (default preset, global flag, URL import, transform, merge and split when qpdf or gs exists, sync and worker mode), idempotency, failure and retry, the `description` progress block, SSE end rule, and signed `description.*` webhooks. Gemini is a PSR-18 stub. Runs on SQLite in the lite profile and PostgreSQL in the full profile |
+| `tests/Unit/ProgressSnapshotTest.php` | `Snapshot::description` and `Snapshot::isFinal` rules |
 | `tests/Feature/S3StorageTest.php` | `S3Storage` over the emulator: put, get, HEAD, ranges, `openRead`/`openRange`, a 3 MiB file checksum, list, delete, multipart with presigned part URLs, presigned PUT |
 | `tests/Feature/RedisQueueTest.php` | RESP queue against a real `redis-server`: push, reserve (no double claim), ack, shared progress, and a worker draining an upload |
 | `tests/Feature/SqlStoreServerTest.php` | Stored mode on PostgreSQL (fresh schema per test) and MySQL, from `FILEVORA_TEST_POSTGRES_URL` / `FILEVORA_TEST_MYSQL_URL`. Skipped when the URL is unset |
@@ -90,7 +92,7 @@ There is no progress assertion helper. Call `processingSnapshot` or `get` and re
 
 ## What is not tested
 
-- Gemini descriptions and semantic search: they need a Gemini key and a network. The code is `implemented`, not `tested`.
+- Gemini descriptions and semantic search against the real API: they need a key and a network. The scheduling, status, progress and webhook behavior around descriptions is `tested` with a stubbed PSR-18 client (`description-automation`, `description-progress`). The real Gemini call and semantic search stay `implemented` or `partial`.
 - Real AWS S3, Cloudflare R2, and MinIO: the S3 tests use the local emulator, which does not check SigV4 signatures. The emulator covers the request shapes the code sends. It does not prove compatibility with a real provider.
 - PostgreSQL and MySQL stored mode are `tested` against real servers in the Docker stack (PostgreSQL 16, MySQL 8). Other server versions are not covered.
 - LibreOffice (`soffice`), Poppler (`pdftoppm`), and `qpdf`: not required in the test suite (`office-pdf`, `pdf-pages`, and PDF merge/split are `implemented`). Video and audio FFmpeg presets are `tested` (`FfmpegEncodingTest`).

@@ -18,6 +18,7 @@ use Filevora\Model\Visibility;
 use Filevora\Presets\Presets;
 use Filevora\Processors\Documents;
 use Filevora\Progress\Estimate;
+use Filevora\Progress\Snapshot;
 use Filevora\Remote\Remote;
 use Filevora\Retention\Cleanup;
 use Filevora\Safety\Scanner;
@@ -44,6 +45,9 @@ use Psr\Log\NullLogger;
  */
 final class FileService
 {
+    /** A describe job stuck in `processing` this long no longer blocks a new one. */
+    private const DESCRIBE_STALE_SECONDS = 900;
+
     private ?Storage $storage = null;
     private ?Store $metadata = null;
     private ?Queue $queue = null;
@@ -972,12 +976,19 @@ final class FileService
         if (empty($row['original_object_key'])) {
             throw \Filevora\fail('ASSET_NOT_FOUND');
         }
+        // `describe: true` asks for a new description of this asset. A new asset (replace: false) also
+        // follows the global setting. An in-place transform keeps what the asset already asked for.
+        $describeExplicit = ($input['describe'] ?? null) === true;
+        $describeCopy = $this->describeIntent($input['describe'] ?? null);
         $preset = isset($input['preset']) ? (string) $input['preset'] : null;
         if ($preset !== null) {
             Presets::assertConfigured($preset, $this->config['presets']);
             $def = Presets::get($preset, $this->config['presets']);
             if (($def['delivery'] ?? '') !== 'transform') {
                 $this->store()->updateAsset($assetId, ['preset' => $preset, 'processing_state' => 'queued', 'updated_at' => Support::nowIso()]);
+                if ($describeExplicit) {
+                    $this->markDescribePending($assetId);
+                }
                 $job = $this->job('preset', $assetId, (string) $row['tenant_id'], ['preset' => $preset]);
                 $this->enqueue($job);
 
@@ -1013,8 +1024,14 @@ final class FileService
             $copy['processing_state'] = 'queued';
             $copy['detected_mime'] = $detected;
             $this->store()->insertAsset($copy);
+            if ($describeCopy) {
+                $this->markDescribePending($target);
+            }
         } else {
             $this->store()->updateAsset($assetId, ['processing_state' => 'queued', 'updated_at' => Support::nowIso()]);
+            if ($describeExplicit) {
+                $this->markDescribePending($assetId);
+            }
         }
         $job = $this->job('transform', $target, (string) $row['tenant_id'], [
             'targetFileId' => $target,
@@ -1034,6 +1051,7 @@ final class FileService
         if (count($assetIds) < 2 || count($assetIds) > 20) {
             throw \Filevora\fail('TRANSFORM_REJECTED', ['message' => 'merge needs 2 to 20 PDF assets.']);
         }
+        $wantDescribe = $this->describeIntent($describe);
         foreach ($assetIds as $id) {
             $row = $this->requireAsset((string) $id, $ctx);
             if (($row['detected_mime'] ?? '') !== 'application/pdf') {
@@ -1047,8 +1065,7 @@ final class FileService
         $file['processing_state'] = 'queued';
         $file['detected_mime'] = 'application/pdf';
         $this->store()->insertAsset($file);
-        if ($describe === true) {
-            $this->describeIntent(true);
+        if ($wantDescribe) {
             $this->markDescribePending($fileId);
         }
         $job = $this->job('pdf.merge', $fileId, $this->tenant($ctx), ['sourceIds' => $assetIds], 1);
@@ -1067,6 +1084,7 @@ final class FileService
         if (count($ranges) < 1 || count($ranges) > 20) {
             throw \Filevora\fail('TRANSFORM_REJECTED', ['message' => 'split accepts 1 to 20 ranges.']);
         }
+        $wantDescribe = $this->describeIntent($describe);
         $outputs = [];
         $ids = [];
         $now = Support::nowIso();
@@ -1077,6 +1095,9 @@ final class FileService
             $file['processing_state'] = 'queued';
             $file['detected_mime'] = 'application/pdf';
             $this->store()->insertAsset($file);
+            if ($wantDescribe) {
+                $this->markDescribePending($id);
+            }
             $ids[] = $id;
             $outputs[] = ['assetId' => $id, 'pages' => array_map('intval', $range)];
         }
@@ -1270,6 +1291,10 @@ final class FileService
             $delivery = $this->getDeliveryUrls($fileId, ['baseUrl' => $options['baseUrl']], $ctx);
             $event['versions'] = $delivery['versions'];
         }
+        $description = Snapshot::description($row);
+        if ($description !== null) {
+            $event['description'] = $description;
+        }
 
         return $event;
     }
@@ -1304,7 +1329,7 @@ final class FileService
                 $previous = $json;
                 yield $event;
             }
-            if ($event['terminal']) {
+            if (Snapshot::isFinal($event)) {
                 return;
             }
             usleep(max(1, $interval) * 1000);
@@ -1431,15 +1456,40 @@ final class FileService
         $this->emitWebhook($fileId, 'processing.failed');
     }
 
+    /**
+     * Records a final description failure. The asset's processing state is not touched. The stored
+     * error is the catalog message of a Filevora error, or a fixed text for anything else, so a
+     * provider message or an internal path never reaches the asset record.
+     */
     public function markDescriptionFailed(string $fileId, \Throwable $error): void
     {
+        $code = $error instanceof \Filevora\Errors\FileSdkError ? $error->code : Snapshot::DESCRIPTION_ERROR_CODE;
+        $message = $error instanceof \Filevora\Errors\FileSdkError ? $error->getMessage() : 'The description could not be created.';
+        $this->logger->warning('description.failed', ['fileId' => $fileId, 'code' => $code]);
         $this->store()->updateAsset($fileId, [
             'description_status' => 'failed',
-            'description_error' => substr($error->getMessage(), 0, 500),
+            'description_error' => substr($message, 0, 500),
             'updated_at' => Support::nowIso(),
         ]);
+        $this->emitDescriptionWebhook($fileId, 'description.failed');
     }
 
+    /** A webhook that cannot be queued must not change the outcome of the description. */
+    private function emitDescriptionWebhook(string $fileId, string $event): void
+    {
+        try {
+            $this->emitWebhook($fileId, $event);
+        } catch (\Throwable $error) {
+            $this->logger->warning('description.webhook_failed', ['fileId' => $fileId, 'event' => $event]);
+        }
+    }
+
+    /**
+     * Queues the description of an asset when one was requested (per asset or by the global
+     * setting). Safe to call from every place that ends processing: it does nothing when no
+     * description was requested, when the description is already done, or when a description job
+     * for this asset is already queued or running. A failure to queue never fails the caller.
+     */
     public function maybeDescribe(string $fileId, bool $allowOriginal): void
     {
         $row = $this->store()->getAsset($fileId);
@@ -1450,11 +1500,34 @@ final class FileService
             return;
         }
         $job = $this->job('describe', $fileId, (string) $row['tenant_id'], ['allowOriginal' => $allowOriginal]);
+        if ($this->config['processing']['mode'] !== 'sync' && $this->describeJobIsActive((string) $job['id'])) {
+            return;
+        }
         try {
             $this->enqueue($job);
         } catch (\Throwable) {
             // A description failure must not fail the upload that queued it.
         }
+    }
+
+    /** A describe job is active while it is queued, or processing and not older than the stale limit. */
+    private function describeJobIsActive(string $jobId): bool
+    {
+        $existing = $this->queue()->get($jobId);
+        if ($existing === null) {
+            return false;
+        }
+        $state = (string) ($existing['state'] ?? '');
+        if ($state === JobState::Queued->value) {
+            return true;
+        }
+        if ($state === JobState::Processing->value) {
+            $updated = strtotime((string) ($existing['updatedAt'] ?? '')) ?: 0;
+
+            return $updated > time() - self::DESCRIBE_STALE_SECONDS;
+        }
+
+        return false;
     }
 
     public function runDescription(string $fileId, bool $allowOriginal): void
@@ -1463,7 +1536,10 @@ final class FileService
         if ($row === null || empty($row['describe_requested'])) {
             return;
         }
-        if (in_array($row['description_status'] ?? '', ['done', 'failed'], true) && !$allowOriginal) {
+        if (($row['description_status'] ?? '') === 'done') {
+            return;
+        }
+        if (($row['description_status'] ?? '') === 'failed' && !$allowOriginal) {
             return;
         }
         if ($this->config['metadata']['mode'] !== 'stored') {
@@ -1475,15 +1551,6 @@ final class FileService
         $bytes = $this->storage()->getObject((string) $row['original_object_key']);
         $mime = (string) ($row['detected_mime'] ?: $row['declared_mime']);
         $result = Gemini::describe($this->config['gemini'], $bytes, $mime, $this->httpClient());
-        $this->store()->updateAsset($fileId, [
-            'description_long' => $result['description_long'],
-            'description_short' => $result['description_short'],
-            'description_status' => 'done',
-            'description_error' => null,
-            'described_at' => Support::nowIso(),
-            'description_model' => $this->config['gemini']['model'],
-            'updated_at' => Support::nowIso(),
-        ]);
         $tags = [];
         foreach ($result['tags'] as $tag) {
             if (is_array($tag) && isset($tag['tag'], $tag['category'])) {
@@ -1507,6 +1574,17 @@ final class FileService
         } catch (\Throwable) {
             $this->store()->deleteEmbedding($fileId);
         }
+        // The status flips to done last, so a client that sees `done` also finds the tags and embedding.
+        $this->store()->updateAsset($fileId, [
+            'description_long' => $result['description_long'],
+            'description_short' => $result['description_short'],
+            'description_status' => 'done',
+            'description_error' => null,
+            'described_at' => Support::nowIso(),
+            'description_model' => $this->config['gemini']['model'],
+            'updated_at' => Support::nowIso(),
+        ]);
+        $this->emitDescriptionWebhook($fileId, 'description.completed');
     }
 
     public function emitWebhook(string $fileId, string $event): void
@@ -2219,7 +2297,7 @@ final class FileService
     private function job(string $type, string $fileId, string $tenantId, array $payload, ?int $maxAttempts = null): array
     {
         $sync = $this->config['processing']['mode'] === 'sync';
-        $id = $sync ? 'inline_' . $fileId . '_' . $type : ($type === 'preset' ? 'preset_' . $fileId : Support::createId('job'));
+        $id = $sync ? 'inline_' . $fileId . '_' . $type : (in_array($type, ['preset', 'describe'], true) ? $type . '_' . $fileId : Support::createId('job'));
 
         return [
             'id' => $id,

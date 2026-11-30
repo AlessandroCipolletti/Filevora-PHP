@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Descriptions
+
+- A requested description now runs on every path that ends processing usably: the default `web-optimized` preset (it was skipped), presets that do not apply, URL import, transform, merge, split, and sync mode. The trigger is idempotent.
+- `transform`, `mergePdfs`, and `splitPdf` honour `describe` and the global `describeAssets` flag (`transform` in place only for `describe: true`).
+- The progress snapshot (JSON and SSE) has an optional `description` block (`status`, `terminal`, and `errorCode` on failure). SSE and `watchProgress` stay open until the description is final.
+- New signed webhooks `description.completed` and `description.failed`. New error code `DESCRIPTION_FAILED` for the snapshot.
+- A retryable description failure stays `pending` until the last attempt. `description_error` holds the catalog message only.
+- Fix: embeddings are now stored and read on PostgreSQL (`BYTEA` was bound as text, and the failure was swallowed).
+
 ## 0.1.0 - 2026-11-27
 
 ### Library

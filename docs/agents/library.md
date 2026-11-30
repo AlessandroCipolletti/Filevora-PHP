@@ -70,12 +70,12 @@ A file record includes `id`, `tenantId`, `ownerId`, `originalName`, `declaredMim
 | `mergePdfs($assetIds, $ctx, $describe = null)` | 202. 2–20 PDFs |
 | `splitPdf($assetId, $ranges, $ctx, $describe = null)` | 202. 1–20 ranges |
 | `normalize($fileId, $input, $ctx)` | Not an HTTP route. PDF text, CSV, or XLSX, in process |
-| `describeAsset($fileId, $ctx)` | 202 |
+| `describeAsset($fileId, $ctx)` | 202. Retries or forces a description. Descriptions otherwise run automatically for a requested asset |
 | `process($fileId, $input, $ctx)` | Queues a preset or recipe |
 | `getJob($jobId, $ctx)` | Job row |
 | `cancelJob($jobId, $ctx)` | Marks job `cancelled`, clears live progress, and sends `SIGTERM` to any recorded FFmpeg runner PID |
 | `processingSnapshot($fileId, $ctx, $options = [])` | Single progress snapshot (`phase`, `percentage`, `etaMs`, `quiet`, `uploadPercentage`, `processingState`, `variants`, `error`) |
-| `watchProgress($fileId, $ctx, $options = [])` | Generator yielding deduplicated snapshots until `completed` or `failed`. Backing source for `GET /files/:fileId/progress` SSE (`SseStream`) |
+| `watchProgress($fileId, $ctx, $options = [])` | Generator yielding deduplicated snapshots until processing is final and, when a description was requested, the description is final (`description.terminal`). Backing source for `GET /files/:fileId/progress` SSE (`SseStream`) |
 | `listPresets()` | Name, families, delivery |
 
 `transform` with a versions preset (`pdf-text`, `poster`, …) queues a preset job and returns `replace: false`. A transform-delivery preset (`thumbnail`, `avatar`, …) or raw `operations` replaces the original unless `replace` is `false`, which creates a new asset id.

@@ -30,12 +30,22 @@ With S3, `openRead` and `openRange` download the object to a temporary file firs
 
 `GET /files/:fileId/progress` negotiates by `Accept` header (and `?format=json`):
 
-- Default / `Accept: text/event-stream` (including browser `EventSource`): returns `200 text/event-stream; charset=utf-8` with `cache-control: no-store` and `x-accel-buffering: no`, streaming `data: {...}\n\n` snapshots via [src/Http/SseStream.php](../../src/Http/SseStream.php) until `phase` reaches `completed` or `failed`.
+- Default / `Accept: text/event-stream` (including browser `EventSource`): returns `200 text/event-stream; charset=utf-8` with `cache-control: no-store` and `x-accel-buffering: no`, streaming `data: {...}\n\n` snapshots via [src/Http/SseStream.php](../../src/Http/SseStream.php) until `phase` reaches `completed` or `failed`. For an asset that requested a description it also waits for `description.terminal`.
 - `Accept: application/json` or `?format=json`: returns a single `200 application/json` snapshot from `processingSnapshot`.
 
-Keep PHP's execution model in mind: under classic PHP-FPM, each open SSE request occupies one FPM worker process until encoding finishes or the client disconnects. When FPM worker slots are scarce and encodings are long, poll `GET /files/:fileId/progress` with `Accept: application/json` or pair uploads with signed webhooks (`upload.completed`, `processing.completed`, `processing.failed`, `transform.completed`).
+Keep PHP's execution model in mind: under classic PHP-FPM, each open SSE request occupies one FPM worker process until encoding finishes or the client disconnects. When FPM worker slots are scarce and encodings are long, poll `GET /files/:fileId/progress` with `Accept: application/json` or pair uploads with signed webhooks (`upload.completed`, `processing.completed`, `processing.failed`, `transform.completed`, `description.completed`, `description.failed`).
 
 `percentage` and `etaMs` are populated during chunked HTTP uploads, remote URL imports (when `Content-Length` is known), and FFmpeg video/audio transcodes (when input duration is known via `ffprobe`). Image, PDF, and Office jobs emit state transitions (`queued` → `processing` → `completed` / `failed`) with `quiet: true` and `percentage: null`. Direct S3 uploads (`s3-presigned`, `s3-multipart`) have `uploadPercentage: null` because bytes go straight to S3.
+
+## Descriptions
+
+Descriptions run automatically and report progress (see [descriptions.md](descriptions.md)). These points are easy to get wrong:
+
+- The tests stub Gemini. The real API, its prompts, models and embedding quality are not covered. `gemini-descriptions` stays `implemented`.
+- An asset left `pending` by an older version is not backfilled. It stays `pending` until `POST /files/:fileId/describe` is called for it.
+- A `pending` description that no job will ever finish keeps an SSE stream open until the client disconnects. This can only happen when a request was recorded without a trigger, for example after a queue loss. Poll with `Accept: application/json` if that matters.
+- `Pipeline::afterVerified` still calls `maybeDescribe` when the safety scan rejects an asset. That sends bytes the scan flagged to Gemini and leaves a pending description on a failed asset. The progress stream closes with the failed processing state, so it does not wait. Recommendation: stop calling `maybeDescribe` in that branch. It was not changed here.
+- The TypeScript package may or may not have the same defect. Do not assume it matches.
 
 ## List and search
 

@@ -131,7 +131,7 @@ The HTTP routes, error codes, presets, and library methods follow the TypeScript
 - Presets: `web-optimized`, `thumbnail`, `avatar`, `og-image`, `hero`, `social-square`, `video-480p`, `video-720p`, `video-1080p`, `video-preview`, `poster`, `thumbnails`, `sprites`, `pdf-pages`, `pdf-text`, `pdf-cover`, `audio-mp3`, `audio-aac`, `audio-loudnorm`, `audio-waveform`, `audio-describe`, `office-pdf`.
 - Transforms, PDF merge and split (needs `qpdf` or Ghostscript), CSV and XLSX normalize.
 - HMAC `/content` URLs, public `/public` URLs, revoke by rotating the asset salt.
-- Webhooks for `upload.completed`, `processing.completed`, `processing.failed`, and `transform.completed`. `Filevora\verifyWebhookSignature()` checks received ones against the raw body.
+- Webhooks for `upload.completed`, `processing.completed`, `processing.failed`, `transform.completed`, `description.completed`, and `description.failed`. `Filevora\verifyWebhookSignature()` checks received ones against the raw body.
 - `Filevora\explainError()` returns the redacted error body and can add an AI `suggestion` through an optional `Explainer`. The error code never changes.
 - Retention sweep, remote URL import with private-address checks, optional ClamAV.
 - Gemini descriptions and semantic search in stored mode when `FILEVORA_GEMINI_API_KEY` is set. These are not covered by the test suite.

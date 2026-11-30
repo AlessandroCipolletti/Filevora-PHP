@@ -1,6 +1,8 @@
 # Webhooks
 
-Events: `upload.completed`, `processing.completed`, `processing.failed`, `transform.completed`.
+Events: `upload.completed`, `processing.completed`, `processing.failed`, `transform.completed`, `description.completed`, `description.failed`.
+
+`description.completed` and `description.failed` fire when an asset's description reaches its final state (see [descriptions.md](descriptions.md)). The body is the progress snapshot with its `description` block. A failed description never changes the processing state, so `processing.completed` is still the processing event.
 
 A global target is `FILEVORA_WEBHOOK_URL` plus `FILEVORA_WEBHOOK_SECRET`. A single upload may pass `webhook: {url, secret}` on `createUploadSession`. Missing url or secret throws `WEBHOOK_REJECTED`. The secret is stored in metadata and removed from `get()` records.
 

@@ -60,6 +60,7 @@ final class Catalog
         'DELIVERY_PRIVATE' => [403, 'auth', false, 'This asset is private.'],
         'DESCRIPTION_NOT_CONFIGURED' => [422, 'config', false, 'A description cannot be created without a Gemini API key. Set FILEVORA_GEMINI_API_KEY.'],
         'DESCRIPTION_REQUIRES_DATABASE' => [422, 'config', false, 'Descriptions are stored in the database. Lite mode cannot store them. Set FILEVORA_DATABASE_URL.'],
+        'DESCRIPTION_FAILED' => [500, 'processing', false, 'The description could not be created. The asset itself is not affected. Read description.error on the asset, then call POST /files/:fileId/describe to retry.'],
         'LIST_QUERY_INVALID' => [400, 'config', false, 'A list filter is invalid. The error names the parameter and the values it accepts.'],
         'SEMANTIC_SEARCH_QUERY_INVALID' => [400, 'config', false, 'A search field is invalid. The error names the field and the constraint it breaks.'],
         'EMBEDDING_UNAVAILABLE' => [503, 'processing', true, 'The Gemini embedding call failed. Retry 429, 5xx, and timeouts with backoff; a 400 to 403 is a key, billing, or permission problem and is not retryable.'],
