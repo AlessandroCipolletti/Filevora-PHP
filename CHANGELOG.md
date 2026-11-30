@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0 - 2026-11-30
+
 ### Descriptions
 
 - A requested description now runs on every path that ends processing usably: the default `web-optimized` preset (it was skipped), presets that do not apply, URL import, transform, merge, split, and sync mode. The trigger is idempotent.
