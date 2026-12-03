@@ -21,7 +21,9 @@ use Filevora\Progress\Estimate;
 use Filevora\Progress\Snapshot;
 use Filevora\Remote\Remote;
 use Filevora\Retention\Cleanup;
+use Filevora\Safety\Exif;
 use Filevora\Safety\Scanner;
+use Filevora\Search\Cursor;
 use Filevora\Security\Tokens;
 use Filevora\Storage\FilesystemStorage;
 use Filevora\Storage\Keys;
@@ -336,6 +338,10 @@ final class FileService
             $this->storage()->deleteObject($dest);
             throw \Filevora\fail('UPLOAD_SIZE_MISMATCH');
         }
+        $stripped = $this->applyExifStrip($dest, $detected);
+        if ($stripped !== null) {
+            $assembled = $stripped;
+        }
         $expected = $this->normalizeChecksum($input['checksum'] ?? ($session['checksum'] ?? null));
         if ($expected !== null && !hash_equals($expected, (string) $assembled['checksum'])) {
             $this->storage()->deleteObject($dest);
@@ -524,6 +530,7 @@ final class FileService
             if ((int) $head['bytes'] !== (int) $session['declared_bytes']) {
                 throw \Filevora\fail('UPLOAD_SIZE_MISMATCH');
             }
+            $this->applyExifStrip((string) $session['object_key']);
         }
         $inspected = $this->inspectObject((string) $session['object_key']);
         $detected = $this->resolveDetected($inspected['prefix'], (string) $session['declared_mime']);
@@ -628,6 +635,7 @@ final class FileService
                 throw \Filevora\fail('UNSUPPORTED_MIME');
             }
             $this->assertDetectedSize($downloaded['bytes'], $detected);
+            $this->stripFileInPlace($scratch);
             $key = Keys::originalKey((string) $row['tenant_id'], $fileId, $detected);
             $stored = $this->storage()->putObjectFile($key, $scratch, $detected);
             $this->store()->updateAsset($fileId, [
@@ -806,14 +814,59 @@ final class FileService
 
             return $b['score'] <=> $a['score'];
         });
-        $capped = count($hits) > $maxResults;
-        $hits = array_slice($hits, 0, $maxResults);
-        $page = array_slice($hits, 0, $limit);
+        $scope = $filters;
+        unset($scope['limit'], $scope['cursor'], $scope['sort'], $scope['order']);
+        $fingerprint = Cursor::fingerprint([
+            'query' => $query,
+            'minScoreMicros' => Cursor::scoreToMicros($minScore),
+            'maxResults' => $maxResults,
+            'filters' => $scope,
+            'model' => $model,
+            'dimensions' => $dimensions,
+        ]);
+        $returned = 0;
+        $after = null;
+        if (!empty($input['cursor'])) {
+            if (!is_string($input['cursor'])) {
+                throw \Filevora\fail('SEMANTIC_SEARCH_QUERY_INVALID', ['message' => Cursor::MISMATCH]);
+            }
+            $decoded = Cursor::decode($input['cursor'], $fingerprint);
+            $returned = $decoded['n'];
+            $after = $decoded;
+        }
+        $remaining = $maxResults - $returned;
+        if ($remaining <= 0) {
+            throw \Filevora\fail('SEMANTIC_SEARCH_QUERY_INVALID', ['message' => Cursor::MISMATCH]);
+        }
+        $rankedCount = count($hits);
+        $budget = array_slice($hits, 0, $maxResults);
+        $start = 0;
+        if ($after !== null) {
+            $start = count($budget);
+            foreach ($budget as $index => $hit) {
+                $micros = Cursor::scoreToMicros((float) $hit['score']);
+                if ($micros < $after['s'] || ($micros === $after['s'] && $hit['id'] < $after['id'])) {
+                    $start = $index;
+                    break;
+                }
+            }
+        }
+        $pageLimit = min($limit, $remaining);
+        $page = array_slice($budget, $start, $pageLimit);
         $items = [];
         foreach ($page as $hit) {
             $items[] = ['score' => $hit['score'], 'file' => $this->get($hit['id'], $ctx)];
         }
-        $next = count($hits) > $limit ? Support::base64Url(Support::json(['v' => 1, 'id' => $page[$limit - 1]['id']])) : null;
+        $more = $start + count($page) < count($budget);
+        $capped = $rankedCount > $maxResults && $returned + count($page) >= $maxResults;
+        $last = $page === [] ? null : $page[count($page) - 1];
+        $next = ($more && !$capped && $last !== null) ? Cursor::encode([
+            'v' => 1,
+            's' => Cursor::scoreToMicros((float) $last['score']),
+            'id' => $last['id'],
+            'n' => $returned + count($page),
+            'qh' => $fingerprint,
+        ]) : null;
 
         return [
             'items' => $items,
@@ -1637,6 +1690,49 @@ final class FileService
         }
     }
 
+    /** Rewrite a stored original when EXIF location data must not survive. @return array{key:string,bytes:int,etag:string,checksum:string}|null */
+    private function applyExifStrip(string $key, ?string $mime = null): ?array
+    {
+        $mode = (string) ($this->config['safety']['exif'] ?? 'gps');
+        if ($mode === 'none') {
+            return null;
+        }
+        if ($mime !== null && !str_starts_with($mime, 'image/')) {
+            return null;
+        }
+        $prefix = $this->storage()->getObjectRange($key, 0, 15);
+        if (!str_starts_with($prefix, "\xFF\xD8") && !str_starts_with($prefix, "\x89PNG")) {
+            return null;
+        }
+        $bytes = $this->storage()->getObject($key);
+        $stripped = Exif::strip($bytes, $mode);
+        if ($stripped === $bytes) {
+            return null;
+        }
+
+        return $this->storage()->putObject($key, $stripped, $mime);
+    }
+
+    private function stripFileInPlace(string $path): void
+    {
+        $mode = (string) ($this->config['safety']['exif'] ?? 'gps');
+        if ($mode === 'none' || !is_file($path)) {
+            return;
+        }
+        $prefix = file_get_contents($path, false, null, 0, 16);
+        if ($prefix === false || (!str_starts_with($prefix, "\xFF\xD8") && !str_starts_with($prefix, "\x89PNG"))) {
+            return;
+        }
+        $bytes = file_get_contents($path);
+        if ($bytes === false) {
+            return;
+        }
+        $stripped = Exif::strip($bytes, $mode);
+        if ($stripped !== $bytes) {
+            file_put_contents($path, $stripped);
+        }
+    }
+
     /** @param array<string, mixed> $ctx */
     private function afterVerified(string $fileId, array $ctx): void
     {
@@ -1658,7 +1754,6 @@ final class FileService
                 'metadata_json' => Support::json($meta),
                 'updated_at' => Support::nowIso(),
             ]);
-            $this->maybeDescribe($fileId, true);
 
             return;
         }
@@ -1724,8 +1819,78 @@ final class FileService
         if ($filters['createdTo'] !== null && $created > $filters['createdTo']) {
             return false;
         }
+        $updated = (string) ($row['updated_at'] ?? '');
+        if ($filters['updatedFrom'] !== null && $updated < $filters['updatedFrom']) {
+            return false;
+        }
+        if ($filters['updatedTo'] !== null && $updated > $filters['updatedTo']) {
+            return false;
+        }
+        if (!$this->rowMatchesMedia($row, $filters)) {
+            return false;
+        }
 
         return $this->rowMatchesDescription($row, $filters);
+    }
+
+    /** Duration and pixel filters match any ready variant. @param array<string, mixed> $row @param array<string, mixed> $filters */
+    private function rowMatchesMedia(array $row, array $filters): bool
+    {
+        $needs = $filters['durationMin'] !== null || $filters['durationMax'] !== null
+            || $filters['widthMin'] !== null || $filters['heightMin'] !== null;
+        if (!$needs) {
+            return true;
+        }
+        $ready = [];
+        foreach ($this->store()->variants((string) $row['id']) as $variant) {
+            if (($variant['status'] ?? '') === 'ready') {
+                $ready[] = $variant;
+            }
+        }
+        if ($filters['durationMin'] !== null) {
+            $hit = false;
+            foreach ($ready as $variant) {
+                if ((int) ($variant['duration_ms'] ?? -1) >= $filters['durationMin']) {
+                    $hit = true;
+                    break;
+                }
+            }
+            if (!$hit) {
+                return false;
+            }
+        }
+        if ($filters['durationMax'] !== null) {
+            $hit = false;
+            foreach ($ready as $variant) {
+                if ($variant['duration_ms'] !== null && $variant['duration_ms'] !== '' && (int) $variant['duration_ms'] <= $filters['durationMax']) {
+                    $hit = true;
+                    break;
+                }
+            }
+            if (!$hit) {
+                return false;
+            }
+        }
+        if ($filters['widthMin'] !== null && !$this->variantAtLeast($ready, 'width', $filters['widthMin'])) {
+            return false;
+        }
+        if ($filters['heightMin'] !== null && !$this->variantAtLeast($ready, 'height', $filters['heightMin'])) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /** @param list<array<string, mixed>> $variants */
+    private function variantAtLeast(array $variants, string $field, int $min): bool
+    {
+        foreach ($variants as $variant) {
+            if ((int) ($variant[$field] ?? -1) >= $min) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -1744,9 +1909,15 @@ final class FileService
             return false;
         }
         if ($filters['q'] !== null) {
-            $haystack = strtolower((string) $row['original_name'] . ' ' . $description);
-            if (!str_contains($haystack, strtolower($filters['q']))) {
-                return false;
+            $short = strtolower((string) ($row['description_short'] ?? ''));
+            $long = strtolower($description);
+            foreach (preg_split('/\s+/', strtolower((string) $filters['q'])) ?: [] as $word) {
+                if ($word === '') {
+                    continue;
+                }
+                if (!str_contains($short, $word) && !str_contains($long, $word)) {
+                    return false;
+                }
             }
         }
         if ($filters['tags'] === [] && $filters['tagsAll'] === [] && $filters['tagCategory'] === null) {

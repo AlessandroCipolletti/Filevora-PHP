@@ -55,6 +55,23 @@ final class ConfigTest extends TestCase
     }
 
     #[Group('cap:config-defaults')]
+    public function testRuntimeFollowsTheHostAndFilesRuntimeWins(): void
+    {
+        $lambda = Config::resolve(['env' => 'test', 'processing' => ['mode' => 'sync', 'spawn' => 'never']], [
+            'AWS_LAMBDA_FUNCTION_NAME' => 'fn',
+        ]);
+        $this->assertSame('serverless', $lambda['runtime']);
+        $forced = Config::resolve(['env' => 'test'], [
+            'AWS_LAMBDA_FUNCTION_NAME' => 'fn',
+            'FILES_RUNTIME' => 'long-running',
+        ]);
+        $this->assertSame('long-running', $forced['runtime']);
+        $this->assertFileSdkCode('WORKER_UNSUPPORTED_RUNTIME', static fn () => Config::resolve(['env' => 'test'], [
+            'AWS_LAMBDA_FUNCTION_NAME' => 'fn',
+        ]));
+    }
+
+    #[Group('cap:config-defaults')]
     public function testSyncProcessingIsRejectedOutsideTestEnv(): void
     {
         $this->assertFileSdkCode('INVALID_CONFIG', static fn () => createFiles(['processing' => ['mode' => 'sync']], []));

@@ -125,6 +125,32 @@ final class DescriptionAutomationTest extends TestCase
     }
 
     #[Group('cap:description-automation')]
+    public function testARejectedScanNeverReachesGemini(): void
+    {
+        $files = $this->files([
+            'safety' => ['scanner' => new class () {
+                public function scan(\Psr\Http\Message\StreamInterface $stream): string
+                {
+                    $stream->getContents();
+
+                    return 'infected';
+                }
+            }],
+        ]);
+
+        $uploaded = uploadBytes($files, 'bad.csv', 'text/csv', "infected\n", $this->ctx, ['describe' => true]);
+
+        $record = $files->get($uploaded['id'], $this->ctx);
+        $this->assertSame('quarantined', $record['processingState']);
+        $this->assertSame(0, $this->gemini->describeCalls);
+        $this->assertNull($files->queue()->get('describe_' . $uploaded['id']));
+        $snapshot = $files->processingSnapshot($uploaded['id'], $this->ctx);
+        $this->assertSame('quarantined', $snapshot['state']);
+        $this->assertTrue($snapshot['terminal']);
+        $this->assertSame('MALWARE_DETECTED', $snapshot['errorCode']);
+    }
+
+    #[Group('cap:description-automation')]
     public function testAFailedDescriptionLeavesTheAssetReady(): void
     {
         $files = $this->files();

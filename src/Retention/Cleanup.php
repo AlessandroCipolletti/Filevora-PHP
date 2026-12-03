@@ -51,7 +51,7 @@ final class Cleanup
                 $deleted++;
             }
         }
-        $orphans = $dryRun ? [] : $this->orphans();
+        $orphans = $this->orphans($dryRun);
         $report = [
             'dryRun' => $dryRun,
             'filesEligible' => $eligible,
@@ -122,9 +122,63 @@ final class Cleanup
         }
     }
 
-    /** @return list<array{path:string,reason:string}> */
-    private function orphans(): array
+    /**
+     * Objects in a tenant folder that has no original, older than the cleanup interval.
+     * `.filevora/` is left alone. Dry-run lists them and does not delete.
+     *
+     * @return list<array{path:string,reason:string}>
+     */
+    private function orphans(bool $dryRun): array
     {
-        return [];
+        $minutes = max(1, (int) ($this->files->config['retention']['cleanupIntervalMinutes'] ?? 60));
+        $minAge = $minutes * 60;
+        $now = time();
+        $groups = [];
+        foreach ($this->files->storage()->list('') as $item) {
+            $key = $item['key'];
+            if ($key === '' || str_starts_with($key, '.')) {
+                continue;
+            }
+            $folder = explode('/', $key)[0];
+            if ($folder === '' || str_starts_with($folder, '.')) {
+                continue;
+            }
+            $groups[$folder][] = $item;
+        }
+        $found = [];
+        foreach ($groups as $items) {
+            $hasOriginal = false;
+            foreach ($items as $item) {
+                if (str_contains(basename((string) $item['key']), '_original.')) {
+                    $hasOriginal = true;
+                    break;
+                }
+            }
+            if ($hasOriginal) {
+                continue;
+            }
+            foreach ($items as $item) {
+                $key = (string) $item['key'];
+                $name = basename($key);
+                if (str_starts_with($name, '.')) {
+                    continue;
+                }
+                $modified = strtotime($item['modifiedAt']) ?: 0;
+                if ($now - $modified < $minAge) {
+                    continue;
+                }
+                $found[] = [
+                    'path' => $key,
+                    'reason' => str_ends_with($name, '.partial') ? 'partial-download' : 'version-without-original',
+                ];
+            }
+        }
+        if (!$dryRun) {
+            foreach ($found as $orphan) {
+                $this->files->storage()->deleteObject($orphan['path']);
+            }
+        }
+
+        return $found;
     }
 }

@@ -41,7 +41,7 @@ final class Doctor
         $checks[] = $this->check('pdftoppm', false, $pdf ? 'pass' : 'warn', $pdf ? 'pdftoppm is available.' : 'pdftoppm is missing. PDF page images will fail.', $pdf ? null : 'DOCTOR_PDFTOPPM_MISSING');
         $office = Media::available('soffice');
         $checks[] = $this->check('libreoffice', false, $office ? 'pass' : 'warn', $office ? 'soffice is available.' : 'LibreOffice is missing. Office conversion will fail.', $office ? null : 'DOCTOR_LIBREOFFICE_MISSING');
-        $checks[] = $this->check('scanner', false, 'pass', 'No malware scanner is required.', null);
+        $checks[] = $this->scanner();
         $hook = $this->files->config['webhooks']['url'] ?? null;
         if ($hook) {
             $secret = $this->files->config['webhooks']['secret'] ?? '';
@@ -81,6 +81,30 @@ final class Doctor
             'message' => $message,
             'code' => $code,
         ];
+    }
+
+    /** @return array<string, mixed> */
+    private function scanner(): array
+    {
+        $scanner = $this->files->config['safety']['scanner'] ?? null;
+        if (!is_array($scanner) || ($scanner['driver'] ?? '') !== 'clamav') {
+            return $this->check('scanner', false, 'pass', 'Malware scanning is not configured.', null);
+        }
+        $host = (string) ($scanner['host'] ?? '127.0.0.1');
+        $port = (int) ($scanner['port'] ?? 3310);
+        $socket = @fsockopen($host, $port, $errno, $err, 0.8);
+        $open = $socket !== false;
+        if ($socket !== false) {
+            fclose($socket);
+        }
+
+        return $this->check(
+            'scanner',
+            false,
+            $open ? 'pass' : 'fail',
+            $open ? 'ClamAV accepts connections at ' . $host . ':' . $port . '.' : 'ClamAV did not accept a connection at ' . $host . ':' . $port . '.',
+            $open ? null : 'DOCTOR_SCANNER_UNREACHABLE',
+        );
     }
 
     private function storageRoundtrip(): bool

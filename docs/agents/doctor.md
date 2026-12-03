@@ -20,7 +20,7 @@
 | `ffmpeg-webp` | no | `warn` / `DOCTOR_FFMPEG_WEBP` when libwebp is absent |
 | `pdftoppm` | no | `warn` / `DOCTOR_PDFTOPPM_MISSING` |
 | `libreoffice` | no | `warn` / `DOCTOR_LIBREOFFICE_MISSING` when `soffice` is missing |
-| `scanner` | no | Always pass. It does not connect to ClamAV |
+| `scanner` | no | Pass when malware scanning is off. When the scanner is ClamAV, pass only if a TCP connection to the configured host and port succeeds. Otherwise `DOCTOR_SCANNER_UNREACHABLE` |
 | `webhook` | no | Fail `DOCTOR_WEBHOOK_SECRET` only when a URL is set and the secret is empty |
 | `signing` | no | `warn` / `DOCTOR_SIGNING_SECRET` when visibility is private and `signingSecrets` is empty. Non-production delivery still uses the built-in test secret |
 | `presets` | no | Always pass |

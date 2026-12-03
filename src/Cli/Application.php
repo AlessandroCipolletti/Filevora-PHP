@@ -5,9 +5,13 @@ declare(strict_types=1);
 namespace Filevora\Cli;
 
 use Filevora\Config\Config;
+
+use function Filevora\createFiles;
+
 use Filevora\Errors\Catalog;
 use Filevora\Errors\FileSdkError;
 use Filevora\Http\Handler;
+use Filevora\Server\ListQuery;
 use Filevora\Support;
 use Filevora\Worker\Worker;
 
@@ -340,8 +344,10 @@ PHP;
                     ['name' => 'manifest_lookup', 'description' => 'Return the Filevora capability manifest.'],
                     ['name' => 'validate_config', 'description' => 'Resolve and redact configuration.'],
                     ['name' => 'doctor', 'description' => 'Run health checks.'],
+                    ['name' => 'list_files', 'description' => 'Validate GET /files filters and return the query to send. Does not open the database. Description filters need stored mode and FILEVORA_GEMINI_API_KEY.'],
+                    ['name' => 'semantic_search_assets', 'description' => 'Semantic search over described assets. Returns { items, nextCursor, meta }. tenantId and query are required.'],
                 ]],
-                'tools/call' => self::mcpCall($message['params']['name'] ?? ''),
+                'tools/call' => self::mcpCall((string) ($message['params']['name'] ?? ''), is_array($message['params']['arguments'] ?? null) ? $message['params']['arguments'] : []),
                 default => ['ok' => true],
             };
             fwrite(STDOUT, json_encode(['jsonrpc' => '2.0', 'id' => $id, 'result' => $result]) . "\n");
@@ -350,13 +356,76 @@ PHP;
         return 0;
     }
 
-    private static function mcpCall(string $name): array
+    /** @param array<string, mixed> $args */
+    private static function mcpCall(string $name, array $args = []): array
     {
-        return match ($name) {
-            'validate_config' => ['content' => [['type' => 'text', 'text' => json_encode(Support::redactValue(Config::resolve([], Support::processEnv())))]]],
-            'doctor' => ['content' => [['type' => 'text', 'text' => json_encode(\Filevora\createFiles()->doctor())]]],
-            default => ['content' => [['type' => 'text', 'text' => json_encode(['version' => Support::VERSION, 'errors' => array_keys(Catalog::CODES)])]]],
-        };
+        try {
+            return match ($name) {
+                'validate_config' => self::mcpText(Support::redactValue(Config::resolve([], self::mcpEnv($args)))),
+                'doctor' => self::mcpText(createFiles([], self::mcpEnv($args))->doctor()),
+                'list_files' => self::mcpListFiles($args),
+                'semantic_search_assets' => self::mcpSemanticSearch($args),
+                default => self::mcpText(['version' => Support::VERSION, 'errors' => array_keys(Catalog::CODES)]),
+            };
+        } catch (FileSdkError $error) {
+            return [
+                'content' => [['type' => 'text', 'text' => $error->code . ': ' . $error->getMessage()]],
+                'isError' => true,
+            ];
+        }
+    }
+
+    /** @param array<string, mixed> $args @return array<string, string> */
+    private static function mcpEnv(array $args): array
+    {
+        $extra = is_array($args['env'] ?? null) ? $args['env'] : [];
+        $env = Support::processEnv();
+        foreach ($extra as $key => $value) {
+            if (is_string($key) && is_string($value)) {
+                $env[$key] = $value;
+            }
+        }
+
+        return $env;
+    }
+
+    /** @param array<string, mixed> $args */
+    private static function mcpListFiles(array $args): array
+    {
+        $query = is_array($args['query'] ?? null) ? $args['query'] : [];
+        $parsed = ListQuery::parse($query);
+
+        return self::mcpText([
+            'endpoint' => 'GET /files',
+            'query' => $parsed,
+        ]);
+    }
+
+    /** @param array<string, mixed> $args */
+    private static function mcpSemanticSearch(array $args): array
+    {
+        $tenantId = is_string($args['tenantId'] ?? null) ? $args['tenantId'] : '';
+        if ($tenantId === '') {
+            throw \Filevora\fail('SEMANTIC_SEARCH_QUERY_INVALID', [
+                'message' => 'tenantId is required: the tenant whose assets are searched.',
+            ]);
+        }
+        $input = $args;
+        unset($input['env'], $input['tenantId']);
+        $files = createFiles([], self::mcpEnv($args));
+        try {
+            return self::mcpText($files->semanticSearch($input, [
+                'principal' => ['id' => 'mcp', 'tenantId' => $tenantId],
+            ]));
+        } finally {
+            $files->close();
+        }
+    }
+
+    /** @param mixed $payload */
+    private static function mcpText(mixed $payload): array
+    {
+        return ['content' => [['type' => 'text', 'text' => json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)]]];
     }
 
     private static function unknown(): int

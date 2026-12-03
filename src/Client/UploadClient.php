@@ -54,6 +54,42 @@ final class UploadClient
         return $this->json('POST', '/files/' . rawurlencode($assetId) . '/transform', $body);
     }
 
+    /**
+     * `GET /files` with the same query keys as `FileService::list`.
+     *
+     * @param array<string, mixed> $query
+     * @return array<string, mixed>
+     */
+    public function list(array $query = []): array
+    {
+        $params = [];
+        foreach ($query as $key => $value) {
+            if ($value === null || $value === '') {
+                continue;
+            }
+            $items = is_array($value) ? $value : [$value];
+            $params[] = rawurlencode((string) $key) . '=' . rawurlencode(implode(',', array_map(strval(...), $items)));
+        }
+        $suffix = $params === [] ? '' : '?' . implode('&', $params);
+        $raw = $this->request('GET', '/files' . $suffix, '', 'application/json');
+        $decoded = json_decode($raw, true);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /**
+     * `POST /files/semantic-search`. A string is shorthand for `{ "query": $input }`.
+     *
+     * @param string|array<string, mixed> $input
+     * @return array<string, mixed>
+     */
+    public function semanticSearch(string|array $input): array
+    {
+        $body = is_string($input) ? ['query' => $input] : $input;
+
+        return $this->json('POST', '/files/semantic-search', $body);
+    }
+
     /** Fetches a single JSON progress snapshot (`Accept: application/json`). */
     /** @return array<string, mixed> */
     public function progress(string $fileId): array

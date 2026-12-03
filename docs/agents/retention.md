@@ -22,6 +22,6 @@ Pinned assets are skipped. A matching asset is stamped with `deleted_at` and `gr
 
 `max-age` uses `created_at`. `unused` uses `last_accessed_at`, then `last_touch_at`, then `created_at`. `touch($fileId, $ctx)` writes `last_touch_at`. Opening a delivery URL writes `last_accessed_at`.
 
-The report is `dryRun`, `filesEligible`, `bytesEligible`, `filesDeleted`, `items` (`fileId`, `bytes`, `reason`), and `orphans`. `orphans` is always `[]`. Unreferenced objects are not deleted. A real deletion appends one line to `{storageRoot}/.filevora/cleanup.log`.
+The report is `dryRun`, `filesEligible`, `bytesEligible`, `filesDeleted`, `items` (`fileId`, `bytes`, `reason`), and `orphans` (`path`, `reason`). An orphan is an object in a tenant folder that has no `*_original.*` file and is older than `cleanupIntervalMinutes` (at least one minute). Reasons are `partial-download` and `version-without-original`. `.filevora/` is not swept. A dry run lists orphans and does not delete them. A real deletion appends one line to `{storageRoot}/.filevora/cleanup.log`.
 
 `dryRun: true` does not write `deleted_at` and does not erase bytes.

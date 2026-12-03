@@ -11,4 +11,4 @@
 
 This is the route and error inventory. It is not [capabilities.json](capabilities.json). That file is the status an agent must read before promising a feature (`tested`, `implemented`, `partial`, `unsupported`).
 
-`php bin/filevora mcp` reads one JSON-RPC message per line on stdin and writes one line on stdout. Methods: `initialize`, `tools/list`, `tools/call`. Tools: `manifest_lookup` (version and error codes), `validate_config` (redacted resolved config), `doctor`. There is no tool that lists or uploads files. Do not tell a user the MCP server can search their assets.
+`php bin/filevora mcp` reads one JSON-RPC message per line on stdin and writes one line on stdout. Methods: `initialize`, `tools/list`, `tools/call`. Tools: `manifest_lookup` (version and error codes), `validate_config` (redacted resolved config), `doctor`, `list_files` (validates a `GET /files` query and returns it; it does not open the database), and `semantic_search_assets` (live search; `tenantId` and `query` are required). A tool error is `isError: true` with `CODE: message`.

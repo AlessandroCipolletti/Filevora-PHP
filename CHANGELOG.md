@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- `GET /files` filters `updatedFrom`, `updatedTo`, `durationMin`, `durationMax`, `widthMin`, and `heightMin`. `q` matches every word against the short or long description.
+- Semantic search honours `cursor`. A cursor belongs to one query, score floor, result cap, and filter set.
+- JPEG and PNG GPS metadata is stripped from stored originals when `safety.exif` is `gps` (the default) or `all`.
+- Retention deletes old objects that have no original in their folder. A dry run lists them.
+- `filevora doctor` checks that ClamAV accepts a connection when scanning is configured.
+- MCP tools `list_files` and `semantic_search_assets`.
+- `UploadClient::list` and `UploadClient::semanticSearch`.
+- Runtime detection for Lambda, Vercel, and edge hosts. Those hosts cannot auto-spawn a worker.
+
+### Fixed
+
+- An asset rejected by the malware scanner is not sent to Gemini.
+
 ## 0.2.0 - 2026-11-30
 
 ### Descriptions

@@ -68,6 +68,12 @@ final class ListQuery
             'cursor' => self::text($query['cursor'] ?? null),
             'createdFrom' => self::text($query['createdFrom'] ?? ($query['createdAfter'] ?? null)),
             'createdTo' => self::text($query['createdTo'] ?? null),
+            'updatedFrom' => self::text($query['updatedFrom'] ?? null),
+            'updatedTo' => self::text($query['updatedTo'] ?? null),
+            'durationMin' => self::int($query['durationMin'] ?? null, 'durationMin', 0, PHP_INT_MAX),
+            'durationMax' => self::int($query['durationMax'] ?? null, 'durationMax', 0, PHP_INT_MAX),
+            'widthMin' => self::int($query['widthMin'] ?? null, 'widthMin', 0, PHP_INT_MAX),
+            'heightMin' => self::int($query['heightMin'] ?? null, 'heightMin', 0, PHP_INT_MAX),
         ];
     }
 

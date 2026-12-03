@@ -714,6 +714,23 @@ final class Config
     /** @param array<string, string> $env */
     private static function detectRuntime(array $env): string
     {
+        $forced = $env['FILES_RUNTIME'] ?? '';
+        if (in_array($forced, ['long-running', 'serverless', 'edge'], true)) {
+            return $forced;
+        }
+        if (($env['NEXT_RUNTIME'] ?? '') === 'edge' || ($env['DENO_DEPLOYMENT_ID'] ?? '') !== '') {
+            return 'edge';
+        }
+        $execution = (string) ($env['AWS_EXECUTION_ENV'] ?? '');
+        if (
+            ($env['AWS_LAMBDA_FUNCTION_NAME'] ?? '') !== ''
+            || ($env['VERCEL'] ?? '') !== ''
+            || ($env['FUNCTIONS_WORKER_RUNTIME'] ?? '') !== ''
+            || str_contains($execution, 'AWS_Lambda')
+        ) {
+            return 'serverless';
+        }
+
         return 'long-running';
     }
 

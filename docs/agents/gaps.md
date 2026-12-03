@@ -44,36 +44,33 @@ Descriptions run automatically and report progress (see [descriptions.md](descri
 - The tests stub Gemini. The real API, its prompts, models and embedding quality are not covered. `gemini-descriptions` stays `implemented`.
 - An asset left `pending` by an older version is not backfilled. It stays `pending` until `POST /files/:fileId/describe` is called for it.
 - A `pending` description that no job will ever finish keeps an SSE stream open until the client disconnects. This can only happen when a request was recorded without a trigger, for example after a queue loss. Poll with `Accept: application/json` if that matters.
-- `Pipeline::afterVerified` still calls `maybeDescribe` when the safety scan rejects an asset. That sends bytes the scan flagged to Gemini and leaves a pending description on a failed asset. The progress stream closes with the failed processing state, so it does not wait. Recommendation: stop calling `maybeDescribe` in that branch. It was not changed here.
-- The TypeScript package may or may not have the same defect. Do not assume it matches.
+- A safety scan that rejects an asset does not call `maybeDescribe`. Those bytes are never sent to Gemini.
 
 ## List and search
 
-`ListQuery::parse` accepts a fixed set of keys. [docs/agents/list.md](list.md) lists which keys change the result. Applied without any gate: `type`, `visibility`, `preset`, `status`, `filename`, `sizeMin`, `sizeMax`, `mime`, `createdFrom`, `createdTo`, `sort`, `order`, `limit`, and `cursor`.
+`ListQuery::parse` accepts the keys in [docs/agents/list.md](list.md). Applied without a description gate: `type`, `visibility`, `preset`, `status`, `filename`, `sizeMin`, `sizeMax`, `mime`, `createdFrom`, `createdTo`, `updatedFrom`, `updatedTo`, `durationMin`, `durationMax`, `widthMin`, `heightMin`, `sort`, `order`, `limit`, and `cursor`.
 
-`q`, `tags`, `tagsAll`, `tagCategory`, `descriptionStatus`, and `hasDescription` are applied only in stored mode with `FILEVORA_GEMINI_API_KEY` set. Without both, they throw `LIST_QUERY_INVALID`. No test covers the applied path, because it needs a Gemini key. Treat them as `partial`.
+`q`, `tags`, `tagsAll`, `tagCategory`, `descriptionStatus`, and `hasDescription` are applied only in stored mode with `FILEVORA_GEMINI_API_KEY` set. Without both, they throw `LIST_QUERY_INVALID`. `q` requires every word to match the short or long description.
 
-Duration, width, and height query keys are not parsed.
-
-`semanticSearch` returns `nextCursor`, but it does not read a cursor from the request. The second page cannot be fetched. Score-based pagination is not implemented. It needs stored mode and a Gemini key, and no test covers it.
+`semanticSearch` reads `cursor`. The cursor is tied to the query, `minScore`, `maxResults`, filters, model, and dimensions. A mismatch throws `SEMANTIC_SEARCH_QUERY_INVALID`. It needs stored mode and a Gemini key. The tests stub the embedding call.
 
 Lite mode does not persist tags. `putEmbedding` throws `DESCRIPTION_REQUIRES_DATABASE`.
 
 ## Safety
 
-`safety.exif` defaults to `gps` in config, and `FILEVORA_EXIF_STRIP` is stored on the config. No code strips JPEG APP1 or PNG eXIf metadata. `Images::orient` only reads the EXIF orientation and rotates JPEG orientations 3, 6, and 8. Do not say that GPS data is removed.
+`safety.exif` defaults to `gps`. JPEG APP1 and PNG `eXIf` GPS data are removed from stored originals (`all` drops the whole block, `none` leaves the bytes). `Images::orient` still rotates JPEG orientations 3, 6, and 8.
 
-Doctor's `scanner` check always passes. It does not open a TCP connection to ClamAV. ClamAV scanning (`FILEVORA_MALWARE_SCAN=clamav`) is implemented in [src/Safety/Scanner.php](../../src/Safety/Scanner.php) and is not covered by a test.
+Doctor's `scanner` check opens a TCP connection when the configured scanner is ClamAV. ClamAV scanning (`FILEVORA_MALWARE_SCAN=clamav`) speaks INSTREAM in [src/Safety/Scanner.php](../../src/Safety/Scanner.php).
 
-`Cleanup::orphans` returns an empty list. The retention sweep deletes expired assets only. It does not delete unreferenced objects.
+`Cleanup::orphans` deletes unreferenced objects that are older than the cleanup interval and that sit in a folder with no original. A dry run lists them.
 
 ## Runtime and adapters
 
-`Config::detectRuntime` always returns `long-running`. It does not look at serverless environment variables.
+`Config::detectRuntime` honours `FILES_RUNTIME` and otherwise treats Lambda, Vercel, and a Functions worker as `serverless`, and `NEXT_RUNTIME=edge` or Deno Deploy as `edge`. Serverless and edge reject `processing.mode = worker` with `spawn = on-demand`.
 
-There is no React, Next.js, Express, Fastify, or Hono package. Mount `createFilesHandler` from the host through PSR-7. `Filevora\Client\UploadClient` uploads from PHP over HTTP.
+There is no React, Next.js, Express, Fastify, or Hono package. Mount `createFilesHandler` from the host through PSR-7. `Filevora\Client\UploadClient` uploads from PHP over HTTP and can `list` and `semanticSearch`.
 
-MCP (`php bin/filevora mcp`) answers `initialize`, `tools/list`, and `tools/call` for `manifest_lookup`, `validate_config`, and `doctor`. It has no `list_files` tool.
+MCP (`php bin/filevora mcp`) answers `initialize`, `tools/list`, and `tools/call` for `manifest_lookup`, `validate_config`, `doctor`, `list_files`, and `semantic_search_assets`.
 
 ## Static analysis
 

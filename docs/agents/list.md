@@ -17,6 +17,9 @@ Only verified, non-deleted assets in the caller's tenant are returned.
 | `filename` | Case-insensitive substring of `original_name` | not asserted |
 | `mime` | Prefix of the detected MIME (or declared MIME when detection is empty). `image/` matches every image | `UploadLifecycleTest` |
 | `createdFrom`, `createdTo` (`createdAfter` is an alias for `createdFrom`) | Compared as strings with `created_at`. Use full ISO 8601 timestamps. A date-only `createdTo` excludes that day's records | not asserted |
+| `updatedFrom`, `updatedTo` | Compared as strings with `updated_at` | `ParityPortsTest` |
+| `durationMin`, `durationMax` | Any ready variant whose `duration_ms` is inside the inclusive range. A null duration does not match `durationMax` | `ParityPortsTest` |
+| `widthMin`, `heightMin` | Any ready variant whose `width` or `height` is at least the bound | `ParityPortsTest` |
 | `sizeMin`, `sizeMax` | Integers, inclusive, on `bytes` | not asserted |
 | `sort` | `created`, `updated`, `size`, `filename` | `UploadLifecycleTest` (invalid value) |
 | `order` | `asc` or `desc` | not asserted |
@@ -30,18 +33,14 @@ These are applied only when metadata mode is `stored` and `FILEVORA_GEMINI_API_K
 
 | Query | Rule |
 | --- | --- |
-| `q` | Case-insensitive substring of `original_name` plus the long description |
+| `q` | Every whitespace-separated word must appear in `description_short` or `description_long`. The filename is not part of this match |
 | `tags` | Asset has at least one of these tag names |
 | `tagsAll` | Asset has every one of these tag names |
 | `tagCategory` | Only tags in this category count for `tags` and `tagsAll`. Alone, it requires at least one tag in the category |
 | `descriptionStatus` | Compared with `description_status` (`pending`, `done`, `failed`) |
 | `hasDescription` | `true` when a long description exists |
 
-No test covers these, because they need a Gemini key. Do not claim they are tested. See [gaps.md](gaps.md).
-
-## Keys that are not parsed
-
-Duration, width, and height query keys are not parsed at all. They are ignored, so do not tell a user that a query on them narrowed the list.
+`ParityPortsTest` seeds descriptions and tags and asserts `q` and `tags` without calling Gemini. See [gaps.md](gaps.md) for anything still partial.
 
 ## `nextCursor`
 

@@ -31,7 +31,7 @@ The SSE stream and `watchProgress` stay open until `description.terminal` is tru
 
 Two signed webhooks report the end of the description: `description.completed` and `description.failed`. They use the same target, signature and retry rules as the other events (see [webhooks.md](webhooks.md)), and the body is the progress snapshot including `description`. A description that is `done` always has its tags and embedding stored. An embedding failure does not fail the description. The asset then has no embedding and `semanticSearch` skips it.
 
-The safety scan still calls `maybeDescribe` for an asset that the scan rejected (`afterVerified`). That is unchanged here. See [gaps.md](gaps.md).
+A safety scan that rejects an asset (`MALWARE_DETECTED` or `MALWARE_SCAN_FAILED`) does not call `maybeDescribe`. The bytes are never sent to Gemini.
 
 `describeAsset($fileId, $ctx)` queues a `describe` job and the HTTP route returns 202. Sync mode runs it before returning.
 

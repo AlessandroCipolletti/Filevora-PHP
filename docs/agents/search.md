@@ -31,7 +31,7 @@ Response:
 }
 ```
 
-`nextCursor` is not honored on the following request. Do not offer pagination. Same-tenant embeddings whose blob length is not `dimensions * 4` are skipped.
+`nextCursor` is base64url JSON `{ "v": 1, "s": scoreMicros, "id", "n", "qh" }`. Pass it back with the same `query`, `minScore`, `maxResults`, and filters. A different query or a tampered cursor throws `SEMANTIC_SEARCH_QUERY_INVALID`. `n` is how many hits were already returned, so `maxResults` applies across pages. `capped` is true when matches were dropped because `maxResults` was reached. Same-tenant embeddings whose blob length is not `dimensions * 4` are skipped.
 
 `rowMatches` still applies, with the limits in [list.md](list.md). A tag filter does not narrow semantic hits.
 
