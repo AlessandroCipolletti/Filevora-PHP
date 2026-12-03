@@ -66,6 +66,6 @@
   "notes": [
     "tested means a PHPUnit test with #[Group('cap:<name>')] asserts the behavior. composer test runs them. Unit/CapabilityManifestTest checks the link.",
     "partial, implemented and unsupported are described in docs/agents/gaps.md.",
-    "Do not copy TypeScript examples that depend on BullMQ, Sharp, pdf-lib, or React."
+    "Do not invent adapters, bridges, or dependencies that this package does not ship."
   ]
 }

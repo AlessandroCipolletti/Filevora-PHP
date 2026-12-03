@@ -1,6 +1,6 @@
 # Releasing to Packagist
 
-PHP packages are not published to npm. `composer require filevora/filevora` resolves through [Packagist](https://packagist.org/), which has no upload step and needs no token. A release is a git tag `vX.Y.Z` on the GitHub repository. Packagist learns about the tag through its GitHub webhook and builds the dist zip from `git archive` of that tag. `composer release` runs the checks, bumps the version, and pushes the tag.
+`composer require filevora/filevora` resolves through [Packagist](https://packagist.org/), which has no upload step and needs no token. A release is a git tag `vX.Y.Z` on the GitHub repository. Packagist learns about the tag through its GitHub webhook and builds the dist zip from `git archive` of that tag. `composer release` runs the checks, bumps the version, and pushes the tag.
 
 Run it from the package root, by a maintainer, on `master`. Never from a pull request.
 
@@ -63,4 +63,4 @@ Until step 2 is done, the script warns that the package is not on Packagist and 
 
 ## Not covered
 
-The script does not create a GitHub release, does not publish from CI, and does not call the Packagist API. That matches the original TypeScript release, which needs only `NPM_TOKEN`. Packagist has no equivalent token, so its GitHub webhook does the refresh. A CI job that runs the same steps on a `v*` tag is a possible later step.
+The script does not create a GitHub release, does not publish from CI, and does not call the Packagist API. Packagist needs no upload token: its GitHub webhook refreshes when the tag lands. A CI job that runs the same steps on a `v*` tag is a possible later step.

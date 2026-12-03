@@ -7,7 +7,7 @@ namespace Filevora\Release;
 /**
  * Pure helpers for scripts/release.php: version maths, CHANGELOG rewrite, secret scrubbing,
  * and the release archive check. No I/O here, so tests/Unit/ReleaseLibTest.php covers it.
- * Port of scripts/release-lib.ts in the TypeScript package. Packagist replaces npm: no publish token, only a git tag.
+ * Shared helpers for scripts/release.php. Packagist needs no publish token: a git tag is enough.
  */
 final class ReleaseError extends \RuntimeException
 {

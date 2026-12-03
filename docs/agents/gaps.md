@@ -1,10 +1,10 @@
 # Gaps agents must not paper over
 
-These are real differences from the TypeScript SDK, and places where the PHP code is incomplete. Say them when a user asks. Do not implement around them unless the user asked for that change.
+These are places where the PHP code is incomplete, limited, or easy to over-claim. Say them when a user asks. Do not implement around them unless the user asked for that change.
 
 ## Queue and worker
 
-`config.queue.driver` is the string `bullmq` for parity with the TypeScript package. The PHP worker does not read or write BullMQ keys.
+`config.queue.driver` is the string `bullmq`. The worker does not use BullMQ's Redis key layout.
 
 With `REDIS_URL` or `FILES_REDIS_URL`, jobs are a Redis list `filevora:queue:wait` with keys `filevora:job:{id}`. The client is built in (RESP over a socket, [src/Worker/Queue.php](../../src/Worker/Queue.php)). It sends `AUTH` (user and password, or password only) and `SELECT` from the URL, and opens one connection per command. It does not support TLS (`rediss://`). `ext-redis` is not required and not used.
 

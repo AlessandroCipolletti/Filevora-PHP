@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Filevora\Errors;
 
-/** Stable error codes shared with the TypeScript SDK. */
+/** Stable error codes and HTTP statuses for FileSdkError. */
 final class Catalog
 {
     /** @var array<string, array{0:int,1:string,2:bool,3:string}> */

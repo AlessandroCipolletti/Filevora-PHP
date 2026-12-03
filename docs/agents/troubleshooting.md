@@ -27,7 +27,7 @@ Match the `code` on `FileSdkError`, then the message. Do not retry a code whose 
 | `STORAGE_UNAVAILABLE` | S3 or the webhook endpoint failed. Retry only when `retryable` is true |
 | `WEBHOOK_REJECTED` | Production targets must be `https` unless they are loopback and `allowLoopback` is true |
 | Doctor `ok: false` | Read `checks[]` where `required` is true and `status` is not `pass`. Warnings are not the cause |
-| Worker does nothing | `REDIS_URL` unset uses `{storageRoot}/.filevora/jobs`. A Node BullMQ worker will not see those jobs |
+| Worker does nothing | `REDIS_URL` unset uses `{storageRoot}/.filevora/jobs`. Start `php bin/filevora worker` against the same storage root |
 | Import looks unfinished | `createFromUrl` returns the pre-download record. `get` the id again after the import job |
 
 `php bin/filevora config validate --json` shows the resolved config with secrets redacted. `php bin/filevora doctor --json` checks storage and, in stored mode, the database.

@@ -34,7 +34,7 @@
 
 ### Library
 
-- PHP port of the Filevora SDK: `createFiles()` returns a `FileService` with resumable uploads, private storage, background derivatives, signed short-lived delivery, listing and filters, PDF and media transforms, retention, and webhooks. Every method takes a host-authenticated `$ctx`.
+- First release: `createFiles()` returns a `FileService` with resumable uploads, private storage, background derivatives, signed short-lived delivery, listing and filters, PDF and media transforms, retention, and webhooks. Every method takes a host-authenticated `$ctx`.
 - PSR-15 HTTP handler (`createFilesHandler`), PSR-7 streaming for uploads and range reads, PSR-3 logging, PSR-18 for Gemini, webhooks, and remote import.
 - Storage on the local filesystem or S3-compatible services. Metadata in lite mode (JSON cards) or stored mode (SQLite, PostgreSQL, MySQL).
 

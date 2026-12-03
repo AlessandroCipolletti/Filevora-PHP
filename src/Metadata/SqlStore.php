@@ -6,7 +6,7 @@ namespace Filevora\Metadata;
 
 use Filevora\Support;
 
-/** Stored mode on SQLite, PostgreSQL, or MySQL. Tables match the TypeScript SDK. */
+/** Stored mode on SQLite, PostgreSQL, or MySQL. */
 final class SqlStore implements Store
 {
     private bool $migrated = false;

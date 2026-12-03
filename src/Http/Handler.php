@@ -167,7 +167,7 @@ final class Handler implements RequestHandlerInterface
     /**
      * Serves `GET /files/:fileId/progress`.
      *
-     * Content negotiation matches the TypeScript SDK:
+     * Content negotiation:
      * - `Accept: application/json` (or `?format=json`) returns a single JSON snapshot.
      * - Otherwise (`EventSource` / `Accept: text/event-stream` / default) streams
      *   Server-Sent Events (`data: {...}\n\n`) until a terminal state is reached.

@@ -1,6 +1,6 @@
 # Agents working with Filevora for PHP
 
-This repository is the PHP SDK. Read this file first. Then open only the doc for the task you are doing. Do not read the TypeScript repository and assume this package behaves the same way. Differences that will make an answer wrong are listed in [docs/agents/gaps.md](docs/agents/gaps.md).
+This repository is the PHP SDK. Read this file first. Then open only the doc for the task you are doing. Limits and incomplete areas that are easy to over-claim are listed in [docs/agents/gaps.md](docs/agents/gaps.md).
 
 There is no Filevora account, API key, billing, dashboard, or hosted control plane in this package. `provider: "managed"` and `provider: "hybrid"` throw `FEATURE_NOT_AVAILABLE`. Do not add those.
 
@@ -99,7 +99,7 @@ Composer autoload is PSR-4 `Filevora\` → `src/` plus the file [src/functions.p
 - Do not describe a `partial` or `unsupported` capability as done. Say what the code does today and name the file.
 - Preset and transform operations come from the preset catalog or a fixed `op` string. Do not accept a raw ffmpeg argument string.
 - `processing.mode = sync` is rejected unless `env` is `test`. Production uploads need `php bin/filevora worker`.
-- Queue driver in the resolved config is the string `bullmq` for parity with the TypeScript package. The PHP worker does not read BullMQ keys. See [docs/agents/gaps.md](docs/agents/gaps.md).
+- Queue driver in the resolved config is the string `bullmq`. The worker uses Filevora Redis keys or the filesystem queue, not BullMQ's layout. See [docs/agents/gaps.md](docs/agents/gaps.md).
 
 ## Changing this repository
 

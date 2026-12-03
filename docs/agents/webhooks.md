@@ -22,4 +22,4 @@ Loopback hosts `localhost`, `127.0.0.1`, and `::1` are allowed only when `webhoo
 
 The poster uses curl, follows no redirects, and times out at 20 seconds. HTTP 429 and 5xx throw `STORAGE_UNAVAILABLE` and are retryable. HTTP 300–499 throw `WEBHOOK_REJECTED`. In sync mode, webhook job failures are swallowed so the upload can still finish. In worker mode, a failed webhook job retries when the error is retryable.
 
-The worker posts JSON. Do not expect a BullMQ job id in the signature.
+The worker posts JSON. The signature covers the body, not a queue job id.

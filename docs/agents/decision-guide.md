@@ -15,7 +15,7 @@ Before you tell a user a feature is available, read `status` in [capabilities.js
 
 - `tested`: a PHPUnit test with a matching `cap:` group asserts it (`composer test`). You may describe it as covered.
 - `implemented`: the method or route exists. Say it is implemented and not in the default test suite.
-- `partial`: name the limit in [gaps.md](gaps.md). Do not describe the TypeScript behavior.
+- `partial`: name the limit in [gaps.md](gaps.md). Do not describe a fuller behaviour than the code implements.
 - `unsupported`: say it is not in this package. `managed` and `hybrid` throw `FEATURE_NOT_AVAILABLE`.
 
 The host owns users. Pass a principal into every call. Filevora scopes rows and object keys by `principal.tenantId`.

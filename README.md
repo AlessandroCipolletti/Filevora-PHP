@@ -1,8 +1,8 @@
 # Filevora for PHP
 
-Agents: read [AGENTS.md](AGENTS.md) first, then [docs/agents/README.md](docs/agents/README.md). Do not treat the TypeScript repository as the contract for this package. Feature status is in [docs/agents/capabilities.json](docs/agents/capabilities.json). Limits that are easy to over-claim are in [docs/agents/gaps.md](docs/agents/gaps.md).
+Agents: read [AGENTS.md](AGENTS.md) first, then [docs/agents/README.md](docs/agents/README.md). Feature status is in [docs/agents/capabilities.json](docs/agents/capabilities.json). Limits that are easy to over-claim are in [docs/agents/gaps.md](docs/agents/gaps.md).
 
-Filevora is a headless SDK for the file lifecycle: resumable upload, private storage, background derivatives, and short-lived delivery. This package is the PHP port of the TypeScript SDK. It runs inside your application. There is no Filevora account, API key, or hosted control plane.
+Filevora is a headless PHP SDK for the file lifecycle: resumable upload, private storage, background derivatives, and short-lived delivery. It runs inside your application. There is no Filevora account, API key, or hosted control plane.
 
 Your application keeps users, permissions, and business records. Filevora keeps bytes, versions, and processing jobs.
 
@@ -87,7 +87,7 @@ $file = $files->completeUpload($session['id'], [], $ctx);
 
 ## Worker
 
-With `REDIS_URL` or `FILES_REDIS_URL`, jobs are stored in Redis and any number of machines can share the queue. Without Redis, jobs are JSON files under the storage root. This PHP worker does not read BullMQ's Redis layout from the Node package.
+With `REDIS_URL` or `FILES_REDIS_URL`, jobs are stored in Redis and any number of machines can share the queue. Without Redis, jobs are JSON files under the storage root. The worker uses Filevora Redis keys (or the filesystem queue), not BullMQ's layout, even though `config.queue.driver` is the string `bullmq`.
 
 ```bash
 REDIS_URL=redis://127.0.0.1:6379 php bin/filevora worker
@@ -124,8 +124,6 @@ Bodies are PSR-7 streams. Uploaded parts stream to storage without a full in-mem
 
 ## What this package implements
 
-The HTTP routes, error codes, presets, and library methods follow the TypeScript SDK.
-
 - Resumable chunked upload, abort, checksums, and idempotency keys.
 - Filesystem storage and S3-compatible storage with presigned single and multipart upload (AWS Signature V4).
 - Presets: `web-optimized`, `thumbnail`, `avatar`, `og-image`, `hero`, `social-square`, `video-480p`, `video-720p`, `video-1080p`, `video-preview`, `poster`, `thumbnails`, `sprites`, `pdf-pages`, `pdf-text`, `pdf-cover`, `audio-mp3`, `audio-aac`, `audio-loudnorm`, `audio-waveform`, `audio-describe`, `office-pdf`.
@@ -133,15 +131,15 @@ The HTTP routes, error codes, presets, and library methods follow the TypeScript
 - HMAC `/content` URLs, public `/public` URLs, revoke by rotating the asset salt.
 - Webhooks for `upload.completed`, `processing.completed`, `processing.failed`, `transform.completed`, `description.completed`, and `description.failed`. `Filevora\verifyWebhookSignature()` checks received ones against the raw body.
 - `Filevora\explainError()` returns the redacted error body and can add an AI `suggestion` through an optional `Explainer`. The error code never changes.
-- Retention sweep, remote URL import with private-address checks, optional ClamAV.
-- Gemini descriptions and semantic search in stored mode when `FILEVORA_GEMINI_API_KEY` is set. These are not covered by the test suite.
+- Retention sweep, remote URL import with private-address checks, optional ClamAV, and JPEG/PNG EXIF strip (`FILEVORA_EXIF_STRIP`, default `gps`).
+- Gemini descriptions and semantic search in stored mode when `FILEVORA_GEMINI_API_KEY` is set. Live Gemini calls stay `implemented` in the capability manifest; list filters, search cursor, and description automation are covered by tests.
 - `doctor`, `migrate`, `cleanup`, `init`, `worker`, `manifest`, and a small MCP stdio command.
 
 `provider: "managed"` throws `FEATURE_NOT_AVAILABLE`.
 
-React, Next.js, Express, Fastify, and Hono adapters are not part of this package. Mount `createFilesHandler` from any PSR-7 host. Filevora does not install a Laravel or Symfony bridge. See [docs/agents/frameworks.md](docs/agents/frameworks.md).
+This package mounts through PSR-7 / PSR-15. There is no Laravel or Symfony bridge and no React or frontend adapter. See [docs/agents/frameworks.md](docs/agents/frameworks.md).
 
-Environment variable names match the TypeScript SDK (`FILES_*` and `FILEVORA_*`). `php bin/filevora config validate --json` prints the resolved config with secrets removed.
+Configuration uses `FILES_*` and `FILEVORA_*` environment variables. `php bin/filevora config validate --json` prints the resolved config with secrets removed.
 
 ## Library methods
 
@@ -153,7 +151,7 @@ $ctx = ['principal' => ['id' => 'user-1', 'tenantId' => 'acme']];
 
 `ctx['policy']` may set `maxFileBytes`, `allowedMimeTypes`, and `ownerId` for `createUploadSession` only.
 
-Failures throw `Filevora\Errors\FileSdkError`. `Filevora\isFileSdkError($error)` narrows it. `$error->code` is stable. The JSON body matches the TypeScript error catalog.
+Failures throw `Filevora\Errors\FileSdkError`. `Filevora\isFileSdkError($error)` narrows it. `$error->code` is stable. The JSON body is flat: `code`, `message`, `category`, `retryable`, `requestId`.
 
 | Method | Role |
 | --- | --- |
@@ -232,19 +230,18 @@ The suite is PHPUnit (`tests/Unit`, `tests/Feature`). In Docker every test runs 
 
 ## Releasing
 
-Maintainers publish with `composer release -- patch|minor|major|<version>` (rehearse with `composer release:dry`). PHP packages go to Packagist, not npm: a release is a `vX.Y.Z` git tag. See [docs/releasing.md](docs/releasing.md).
+Maintainers publish with `composer release -- patch|minor|major|<version>` (rehearse with `composer release:dry`). A release is a `vX.Y.Z` git tag; Packagist picks it up from the GitHub webhook. See [docs/releasing.md](docs/releasing.md).
 
-## Differences from the TypeScript package
+## Behaviour that is easy to over-claim
 
-The agent contract for those differences is [docs/agents/gaps.md](docs/agents/gaps.md). The short version:
+The full list is [docs/agents/gaps.md](docs/agents/gaps.md). The short version:
 
-- The queue is Redis lists plus JSON job documents (plus `filevora:progress:{fileId}` hashes for live progress/PIDs), or a filesystem queue when Redis is unset. It is not the BullMQ key layout. `config.queue.driver` still says `bullmq`.
+- The queue is Redis lists plus JSON job documents (plus `filevora:progress:{fileId}` hashes for live progress/PIDs), or a filesystem queue when Redis is unset. `config.queue.driver` is the string `bullmq`, but the worker does not use BullMQ keys.
 - `processing.mode = sync` runs only when `env` is `test`. Production uploads run in a separate background worker (`php bin/filevora worker`, or auto-spawned when `processing.spawn` is `auto`/`on-demand` on filesystem storage).
 - URL import in worker mode returns the asset while the download is queued. In sync mode the download finishes before the method returns.
-- List filters for `mime`, dates, and text and tags apply. Tag, text, and description filters need stored mode and a Gemini key, and no test covers them. See [docs/agents/list.md](docs/agents/list.md).
+- List filters for mime, dates, duration, dimensions, text, and tags apply. Description-backed filters need stored mode and a Gemini key. See [docs/agents/list.md](docs/agents/list.md).
 - `shutdownGraceMs` is not enforced on worker stop, though `cancelJob` sends `SIGTERM` to any active FFmpeg runner PID recorded for the file.
-- There is no React package. `Filevora\Client\UploadClient` uploads from PHP and supports `progress($fileId)` and `watchProgress($fileId, $onEvent)`.
-- The doctor runtime check is PHP `>= 8.2` (`php`), in place of the Node version check.
-- `FILEVORA_EXIF_STRIP` is accepted and not applied.
+- `Filevora\Client\UploadClient` uploads from PHP and supports `list`, `semanticSearch`, `progress($fileId)`, and `watchProgress($fileId, $onEvent)`.
+- Doctor checks PHP `>= 8.2` among other host dependencies.
 
 License: MIT.

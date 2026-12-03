@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Filevora;
 
-/** Shared ids, time, encoding, and redaction. Matches the TypeScript helpers. */
+/** Shared ids, time, encoding, and redaction. */
 final class Support
 {
     public const VERSION = '0.3.0';

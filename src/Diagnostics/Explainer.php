@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Filevora\Diagnostics;
 
 /**
- * Optional AI explainer for errors. Port of TypeScript diagnostics/explain.ts.
+ * Optional AI explainer for errors.
  *
  * The explainer receives the redacted error body only. It can add a `suggestion`.
  * It cannot change the stable error code, and a failing explainer leaves the error unchanged.

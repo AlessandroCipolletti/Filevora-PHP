@@ -1,6 +1,6 @@
 # Agent docs
 
-Start at [AGENTS.md](../../AGENTS.md). Then open one file below. Do not treat the TypeScript docs as the contract for this package. Check [gaps.md](gaps.md) before you copy a TypeScript example into PHP.
+Start at [AGENTS.md](../../AGENTS.md). Then open one file below. Check [gaps.md](gaps.md) before you promise a behaviour that is incomplete or partial.
 
 | Task | Doc | Source of truth |
 | --- | --- | --- |

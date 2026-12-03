@@ -1,6 +1,6 @@
 {
   "name": "filevora/filevora",
-  "description": "Headless PHP SDK for resumable uploads, private storage, background derivatives, and short-lived delivery. PHP port of Filevora.",
+  "description": "Headless PHP SDK for resumable uploads, private storage, background derivatives, and short-lived delivery.",
   "type": "library",
   "license": "MIT",
   "require": {
