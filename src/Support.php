@@ -7,7 +7,7 @@ namespace Filevora;
 /** Shared ids, time, encoding, and redaction. Matches the TypeScript helpers. */
 final class Support
 {
-    public const VERSION = '0.2.0';
+    public const VERSION = '0.3.0';
     public const JOB_SCHEMA_VERSION = 1;
     public const METADATA_EXPORT_VERSION = 1;
 

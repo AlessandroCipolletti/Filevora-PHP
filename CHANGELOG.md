@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-03
+
 ### Added
 
 - `GET /files` filters `updatedFrom`, `updatedTo`, `durationMin`, `durationMax`, `widthMin`, and `heightMin`. `q` matches every word against the short or long description.
