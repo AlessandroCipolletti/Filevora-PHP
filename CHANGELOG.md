@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.0 - 2026-12-05
+
 ### Added
 
 - Host attributes on upload, import, direct upload, and text assets. `patchAttrs` merges or replaces them. Keys that start with `filevora` stay internal. A record exposes `attrs`, `libraryHidden`, `textContent`, and `favorited` in stored mode.
