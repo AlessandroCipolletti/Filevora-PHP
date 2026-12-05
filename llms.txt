@@ -1,0 +1,25 @@
+# Filevora for PHP
+
+Navigation index for coding agents. This is not a capability claim. Trust `docs/agents/capabilities.json` and the tests.
+
+- [README](README.md)
+- [Agents](AGENTS.md) — read this first when changing the SDK itself
+- [Host integration](docs/agents/host-integration.md) — start here when adding Filevora to another app. Tenant is your workspace. Preset `media-library` is the HD/STD/SD ladder. Attributes, tags, favorites, text assets, proxy URLs, and download tickets are in that file
+- [Agent docs index](docs/agents/README.md)
+- [Install](docs/agents/install.md)
+- [Decision guide](docs/agents/decision-guide.md)
+- [Library methods](docs/agents/library.md) — every feature as an in-process method on `createFiles()`, with the same validation and error codes as the HTTP route
+- [HTTP routes](docs/agents/http.md)
+- [Capabilities](docs/agents/capabilities.json) — `php bin/filevora capabilities --json` and `php bin/filevora mcp`
+- [Configuration](docs/agents/configuration.md) — no `FILEVORA_DATABASE_URL` is lite mode; a URL selects stored mode. Schemes: `postgres://`, `postgresql://`, `mysql://`, `mariadb://`, `sqlite://` or a file path. Migrate creates `filevora_assets`, `filevora_asset_versions`, `filevora_asset_tags`, `filevora_asset_favorites`, and `filevora_asset_embeddings`. `REDIS_URL` is the job queue and, unless disabled, the delivery URL cache (`filevora:delivery:`)
+- [Presets](docs/agents/presets.md) — default `web-optimized`. `media-library` publishes HD/STD/SD. Set `FILES_DEFAULT_PRESET=media-library` when the product wants those names
+- [List filters](docs/agents/list.md) — `GET /files` only. `type` includes `text`. Tag filters need stored mode and do not need a Gemini key. `q`, `descriptionStatus`, and `hasDescription` need a database and `FILEVORA_GEMINI_API_KEY`. `favorited` needs stored mode. Hidden assets stay out unless `includeHidden=true`
+- [Access control](docs/agents/access-control.md) — `signProxyUrl` (always stream through Filevora), `mintDownloadTicket` (short attachment URL), HMAC delivery, revoke
+- [Descriptions](docs/agents/descriptions.md) — optional Gemini descriptions in stored mode. Manual tags are left alone when a description finishes
+- [Semantic search](docs/agents/search.md)
+- [Direct S3 upload](docs/agents/direct-upload.md)
+- [Doctor](docs/agents/doctor.md)
+- [Gaps](docs/agents/gaps.md) — do not over-claim
+- [Troubleshooting](docs/agents/troubleshooting.md)
+- [Changelog](CHANGELOG.md)
+- [Releasing](docs/releasing.md) — maintainers only. Agents must not run `composer release`

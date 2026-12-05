@@ -14,6 +14,8 @@ final class Mime
         'image/webp',
         'image/gif',
         'image/avif',
+        'image/heic',
+        'image/heif',
         'video/mp4',
         'video/quicktime',
         'video/webm',
@@ -38,6 +40,8 @@ final class Mime
         'image/webp' => 'webp',
         'image/gif' => 'gif',
         'image/avif' => 'avif',
+        'image/heic' => 'heic',
+        'image/heif' => 'heif',
         'video/mp4' => 'mp4',
         'video/webm' => 'webm',
         'video/quicktime' => 'mov',
@@ -98,6 +102,9 @@ final class Mime
         }
         if ($len >= 12 && $ascii(4, 4) === 'ftyp') {
             $brand = $ascii(8, 4);
+            if (in_array($brand, ['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1', 'heim', 'heis'], true)) {
+                return 'image/heic';
+            }
             if (str_starts_with($brand, 'qt')) {
                 return 'video/quicktime';
             }
@@ -136,6 +143,9 @@ final class Mime
     public static function compatible(string $declared, string $detected): bool
     {
         if ($declared === $detected) {
+            return true;
+        }
+        if ($detected === 'image/heic' && ($declared === 'image/heic' || $declared === 'image/heif')) {
             return true;
         }
         if ($detected !== 'application/zip') {

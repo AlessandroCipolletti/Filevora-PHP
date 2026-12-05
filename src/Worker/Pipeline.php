@@ -9,6 +9,7 @@ use Filevora\Presets\Presets;
 use Filevora\Processors\Documents;
 use Filevora\Processors\Images;
 use Filevora\Processors\Media;
+use Filevora\Processors\MediaLibrary;
 use Filevora\Server\FileService;
 use Filevora\Storage\Keys;
 use Filevora\Support;
@@ -105,11 +106,14 @@ final class Pipeline
         $tenant = (string) $row['tenant_id'];
         $key = (string) $row['original_object_key'];
         $this->files->store()->updateAsset($fileId, ['processing_state' => 'processing', 'updated_at' => Support::nowIso()]);
-        $names = $preset === 'web-optimized'
-            ? $this->legacy($fileId, $tenant, $mime, $key)
-            : $this->named($fileId, $tenant, $preset, $mime, $key);
+        $names = match ($preset) {
+            'web-optimized' => $this->legacy($fileId, $tenant, $mime, $key),
+            'media-library' => MediaLibrary::publish($this->files, $fileId, $tenant, $mime, $key),
+            default => $this->named($fileId, $tenant, $preset, $mime, $key),
+        };
         $this->files->store()->updateAsset($fileId, ['processing_state' => 'ready', 'updated_at' => Support::nowIso()]);
         $this->files->emitWebhook($fileId, 'processing.completed');
+        $this->files->invalidateDeliveryCache($tenant, $fileId);
         $this->files->maybeDescribe($fileId, true);
 
         return ['variants' => $names, 'processingState' => 'ready'];
@@ -154,6 +158,15 @@ final class Pipeline
         }
         $source = $this->source($key, 'src', 'bin');
         $probe = Media::probe($ffprobe, $source);
+        if (Media::isAudioOnlyProbe(Media::summarize($probe))) {
+            $this->files->store()->updateAsset($fileId, [
+                'detected_mime' => 'audio/webm',
+                'updated_at' => Support::nowIso(),
+            ]);
+            $this->audioFile($fileId, $tenantId, $key, 'optimized', 'aac', 128, false, 'web-optimized');
+
+            return ['optimized'];
+        }
         $duration = Media::durationMs($probe);
         $maxDuration = (int) $this->files->config['processing']['videoMaxDurationSeconds'];
         if ($duration > $maxDuration * 1000) {
@@ -889,8 +902,7 @@ final class Pipeline
     }
 
     /**
-     * Builds FFmpeg progress, runner PID, and cancellation hooks matching
-     * packages/filevora/src/processors/ffmpeg.ts.
+     * Builds FFmpeg progress, runner PID, and cancellation hooks for the current job.
      *
      * @return array{
      *     durationMs: int,

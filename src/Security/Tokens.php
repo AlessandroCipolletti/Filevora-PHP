@@ -25,7 +25,7 @@ final class Tokens
         return [];
     }
 
-    /** @param array{f:string,n:string,exp:int,s:string,d?:string,ip?:string} $claims */
+    /** @param array{f:string,n:string,exp:int,s:string,d?:string,ip?:string,disp?:string} $claims */
     public static function sign(string $secret, array $claims): string
     {
         $body = Support::base64Url(Support::json($claims));
@@ -36,7 +36,7 @@ final class Tokens
 
     /**
      * @param list<string> $secrets
-     * @return array{f:string,n:string,exp:int,s:string,d?:string,ip?:string}
+     * @return array{f:string,n:string,exp:int,s:string,d?:string,ip?:string,disp?:string}
      */
     public static function verify(string $token, array $secrets): array
     {
@@ -88,6 +88,9 @@ final class Tokens
         }
         if (is_string($payload['ip'] ?? null) && $payload['ip'] !== '') {
             $claims['ip'] = $payload['ip'];
+        }
+        if (($payload['disp'] ?? null) === 'inline' || ($payload['disp'] ?? null) === 'attachment') {
+            $claims['disp'] = $payload['disp'];
         }
 
         return $claims;

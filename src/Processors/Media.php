@@ -190,6 +190,61 @@ final class Media
         return ['width' => 0, 'height' => 0, 'codec' => ''];
     }
 
+    /**
+     * Picture size, codecs, and alpha from an ffprobe document.
+     *
+     * @param array<string, mixed> $probe
+     * @return array{width:int,height:int,videoCodec:string,audioCodec:string,hasAlpha:bool,durationMs:int}
+     */
+    public static function summarize(array $probe): array
+    {
+        $width = 0;
+        $height = 0;
+        $videoCodec = '';
+        $audioCodec = '';
+        $hasAlpha = false;
+        foreach ($probe['streams'] ?? [] as $stream) {
+            if (!is_array($stream)) {
+                continue;
+            }
+            if (($stream['codec_type'] ?? '') === 'video') {
+                $videoCodec = (string) ($stream['codec_name'] ?? $videoCodec);
+                $width = (int) ($stream['width'] ?? 0);
+                $height = (int) ($stream['height'] ?? 0);
+                $pix = (string) ($stream['pix_fmt'] ?? '');
+                if (str_contains($pix, 'yuva') || str_contains($pix, 'rgba')) {
+                    $hasAlpha = true;
+                }
+            }
+            if (($stream['codec_type'] ?? '') === 'audio' && ($stream['codec_name'] ?? '') !== '') {
+                $audioCodec = (string) $stream['codec_name'];
+            }
+        }
+
+        return [
+            'width' => $width,
+            'height' => $height,
+            'videoCodec' => $videoCodec,
+            'audioCodec' => $audioCodec,
+            'hasAlpha' => $hasAlpha,
+            'durationMs' => self::durationMs($probe),
+        ];
+    }
+
+    /**
+     * Audio-only container, including a video stream with no picture
+     * (a microphone WebM). A real picture has width and height above zero.
+     *
+     * @param array<string, mixed> $probe Summary from summarize(), or the same keys directly.
+     */
+    public static function isAudioOnlyProbe(array $probe): bool
+    {
+        $hasPicture = (int) ($probe['width'] ?? 0) > 0 && (int) ($probe['height'] ?? 0) > 0;
+        $audio = (string) ($probe['audioCodec'] ?? '') !== '';
+
+        return !$hasPicture && $audio;
+    }
+
     public static function hasWebpEncoder(string $ffmpeg): bool
     {
         try {

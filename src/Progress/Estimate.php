@@ -4,10 +4,7 @@ declare(strict_types=1);
 
 namespace Filevora\Progress;
 
-/**
- * Progress math shared by FFmpeg encoding and remote downloads.
- * Mirrors packages/filevora/src/progress/estimate.ts.
- */
+/** Progress math shared by FFmpeg encoding and remote downloads. */
 final class Estimate
 {
     /** Remaining time in milliseconds from a monotonic 0..1 ratio, or null until usable. */

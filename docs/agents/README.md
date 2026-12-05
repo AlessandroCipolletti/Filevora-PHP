@@ -8,6 +8,7 @@ Start at [AGENTS.md](../../AGENTS.md). Then open one file below. Check [gaps.md]
 | Install and first call | [install.md](install.md) | [src/functions.php](../../src/functions.php) |
 | Choose this library or not | [decision-guide.md](decision-guide.md) | |
 | Library methods and `$ctx` | [library.md](library.md) | [src/Server/FileService.php](../../src/Server/FileService.php) |
+| Add Filevora to a host app | [host-integration.md](host-integration.md) | [src/functions.php](../../src/functions.php) |
 | HTTP routes | [http.md](http.md) | [src/Http/Handler.php](../../src/Http/Handler.php) |
 | Options and environment | [configuration.md](configuration.md) | [src/Config/Config.php](../../src/Config/Config.php) |
 | Error codes | [errors.md](errors.md) | [src/Errors/Catalog.php](../../src/Errors/Catalog.php) |

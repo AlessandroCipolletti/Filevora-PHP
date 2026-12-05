@@ -123,6 +123,12 @@ final class Handler implements RequestHandlerInterface
             'assets' => $files->listAssetIds($query, $ctx),
             'cleanup' => $files->retentionSweep(['dryRun' => ($json['dryRun'] ?? false) === true], $ctx),
             'from-url' => $files->createFromUrl($json, $ctx),
+            'create-text' => $files->createTextAsset([
+                'text' => is_string($json['text'] ?? null) ? $json['text'] : '',
+                'name' => is_string($json['name'] ?? null) ? $json['name'] : null,
+                'visibility' => ($json['visibility'] ?? null) === 'public' || ($json['visibility'] ?? null) === 'private' ? $json['visibility'] : null,
+                'attrs' => $this->attrsField($json),
+            ], $ctx),
             'batch' => ['assets' => $files->getMany(is_array($json['assetIds'] ?? null) ? $json['assetIds'] : [], $ctx)],
             'list' => $files->list($query, $ctx),
             'semantic-search' => $files->semanticSearch($json, $ctx),
@@ -139,12 +145,30 @@ final class Handler implements RequestHandlerInterface
                 'baseUrl' => $baseUrl,
                 'expiresInSeconds' => isset($json['expiresInSeconds']) ? (int) $json['expiresInSeconds'] : null,
             ], $ctx),
+            'patch-attrs' => $files->patchAttrs($id, $this->attrsField($json), $ctx, 'merge'),
+            'replace-attrs' => $files->patchAttrs($id, $this->attrsField($json), $ctx, 'replace'),
+            'replace-tags' => $files->replaceTags($id, $this->tagList($json['tags'] ?? null), $ctx),
+            'add-tags' => $files->addTags($id, $this->tagList($json['tags'] ?? null), $ctx),
+            'remove-tags' => $files->removeTags($id, $this->tagList($json['tags'] ?? null), $ctx),
+            'favorite' => $files->setFavorite($id, ($json['favorite'] ?? null) === true, $ctx),
+            'library-hidden' => $files->setLibraryHidden($id, ($json['hidden'] ?? null) === true, $ctx),
+            'proxy' => $files->signProxyUrl($id, [
+                'version' => is_string($json['version'] ?? null) ? $json['version'] : null,
+                'expiresIn' => isset($json['expiresIn']) ? (int) $json['expiresIn'] : null,
+                'baseUrl' => $baseUrl,
+            ], $ctx),
+            'download-ticket' => $files->mintDownloadTicket($id, [
+                'version' => is_string($json['version'] ?? null) ? $json['version'] : null,
+                'filename' => is_string($json['filename'] ?? null) ? $json['filename'] : null,
+                'expiresIn' => isset($json['expiresIn']) ? (int) $json['expiresIn'] : null,
+                'baseUrl' => $baseUrl,
+            ], $ctx),
             'visibility' => $files->setVisibility($id, (string) ($json['visibility'] ?? ''), $ctx),
             'revoke' => $files->revokeUrls($id, $ctx),
             default => throw \Filevora\fail('NOT_FOUND'),
         };
         $status = match ($route['name']) {
-            'create-session', 'direct' => 201,
+            'create-session', 'direct', 'create-text' => 201,
             'from-url', 'merge', 'split', 'describe', 'transform' => 202,
             default => 200,
         };
@@ -219,8 +243,12 @@ final class Handler implements RequestHandlerInterface
     private function content(ServerRequestInterface $request, string $token): ResponseInterface
     {
         $opened = $this->files()->openOriginal($token, $this->range($request), $this->ip($request));
+        $disposition = (string) ($opened['disposition'] ?? 'attachment');
+        if ($disposition !== 'inline' && $disposition !== 'attachment') {
+            $disposition = 'attachment';
+        }
 
-        return $this->bytes($opened, 'attachment', 'private, no-store');
+        return $this->bytes($opened, $disposition, 'private, no-store');
     }
 
     private function publicFile(ServerRequestInterface $request, string $assetId, string $version): ResponseInterface
@@ -315,12 +343,22 @@ final class Handler implements RequestHandlerInterface
             ['GET', '/assets', 'assets', 'file.list'],
             ['POST', '/retention/cleanup', 'cleanup', 'retention.run'],
             ['POST', '/assets/from-url', 'from-url', 'file.import'],
+            ['POST', '/files/text', 'create-text', 'file.import'],
             ['POST', '/files/batch', 'batch', 'file.read'],
             ['GET', '/files', 'list', 'file.list'],
             ['POST', '/files/semantic-search', 'semantic-search', 'file.list'],
             ['GET', '/files/:fileId/versions', 'versions', 'delivery.sign'],
             ['GET', '/files/:fileId/progress', 'progress', 'job.read'],
             ['POST', '/files/:fileId/delivery', 'delivery', 'delivery.sign'],
+            ['PATCH', '/files/:fileId/attrs', 'patch-attrs', 'file.visibility'],
+            ['PUT', '/files/:fileId/attrs', 'replace-attrs', 'file.visibility'],
+            ['PUT', '/files/:fileId/tags', 'replace-tags', 'file.visibility'],
+            ['POST', '/files/:fileId/tags', 'add-tags', 'file.visibility'],
+            ['DELETE', '/files/:fileId/tags', 'remove-tags', 'file.visibility'],
+            ['PUT', '/files/:fileId/favorite', 'favorite', 'file.visibility'],
+            ['PUT', '/files/:fileId/library-hidden', 'library-hidden', 'file.visibility'],
+            ['POST', '/files/:fileId/proxy', 'proxy', 'delivery.sign'],
+            ['POST', '/files/:fileId/download-ticket', 'download-ticket', 'delivery.sign'],
             ['PUT', '/files/:fileId/visibility', 'visibility', 'file.visibility'],
             ['POST', '/files/:fileId/revoke-urls', 'revoke', 'delivery.revoke'],
             ['POST', '/files/:fileId/split', 'split', 'process.request'],
@@ -342,14 +380,22 @@ final class Handler implements RequestHandlerInterface
     }
 
     /**
-     * Reads a JSON body of at most JSON_LIMIT bytes. Methods without a JSON body and
-     * PUT part uploads return an empty array, so their stream is left untouched.
+     * Reads a JSON body of at most JSON_LIMIT bytes. GET and HEAD have no body.
+     * PUT part uploads stay streamed. Other PUT, PATCH, and DELETE /tags bodies are JSON.
      *
      * @return array<string, mixed>
      */
     private function jsonBody(ServerRequestInterface $request): array
     {
-        if (in_array($request->getMethod(), ['GET', 'DELETE', 'PUT'], true)) {
+        $method = strtoupper($request->getMethod());
+        if (in_array($method, ['GET', 'HEAD'], true)) {
+            return [];
+        }
+        $path = $request->getUri()->getPath();
+        if ($method === 'PUT' && preg_match('#/parts/[^/]+$#', $path)) {
+            return [];
+        }
+        if ($method === 'DELETE' && !preg_match('#/tags$#', $path)) {
             return [];
         }
         $body = $request->getBody();
@@ -370,6 +416,44 @@ final class Handler implements RequestHandlerInterface
         }
 
         return $decoded;
+    }
+
+    /** @return array<string, string> */
+    private function attrsField(array $json): array
+    {
+        $value = $json['attrs'] ?? ($json['metadata'] ?? null);
+        if (!is_array($value) || array_is_list($value)) {
+            return [];
+        }
+        $attrs = [];
+        foreach ($value as $key => $item) {
+            if (is_string($item)) {
+                $attrs[(string) $key] = $item;
+            }
+        }
+
+        return $attrs;
+    }
+
+    /** @return list<array{tag:string,category?:string}> */
+    private function tagList(mixed $value): array
+    {
+        if (!is_array($value)) {
+            return [];
+        }
+        $out = [];
+        foreach ($value as $item) {
+            if (!is_array($item) || !is_string($item['tag'] ?? null)) {
+                continue;
+            }
+            $tag = ['tag' => $item['tag']];
+            if (is_string($item['category'] ?? null)) {
+                $tag['category'] = $item['category'];
+            }
+            $out[] = $tag;
+        }
+
+        return $out;
     }
 
     /** @param list<mixed> $ranges @return list<list<int>> */

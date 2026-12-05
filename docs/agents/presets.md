@@ -2,13 +2,14 @@
 
 Names live in `Filevora\Presets\Presets::BUILT_IN_NAMES`. An unknown name throws `INVALID_CONFIG` and lists only the image and video names (`LISTED_IN_ERROR`), not the PDF, audio, or office names. Those longer names are still valid.
 
-`shouldQueue` is false when the sniffed family is not in the preset's `families`. `web-optimized` queues only `image/*`, `video/*`, and `audio/*`. A PNG uploaded with `pdf-text` is stored and not encoded.
+`shouldQueue` is false when the sniffed family is not in the preset's `families`. `web-optimized` and `media-library` queue only `image/*`, `video/*`, and `audio/*`. A PNG uploaded with `pdf-text` is stored and not encoded. `image/heic` and `image/heif` are allowed MIME types.
 
 Default preset is `web-optimized`.
 
 | Preset | Family | What the worker writes |
 | --- | --- | --- |
-| `web-optimized` | image, video, audio | Image: WebP `thumbnail` (width `thumbnailWidth`), `optimized` (1280), `hd` (1920), without enlargement. Video: still `thumbnail`, `optimized` at 720, `hd` only when source height is above 720 and `videoMaxOutputHeight` is at least 1080. Audio: AAC `optimized` |
+| `media-library` | image, video, audio | Image: `HD` PNG long edge 5000, `STD` WebP 2500, `SD` WebP 640, quality 90, no enlargement. Audio: `HD` MP3 320 kbps, `SD` MP3 128 kbps. Video: `HD` 3840, `STD` 1920, `SD` 640 MP4, WebP thumbs, `AUDIO` AAC 128 kbps M4A when the file has audio. Alpha video also writes `HD_T`, `STD_T`, `SD_T` WebM and PNG thumbs. HEIC/HEIF becomes PNG first (`PROCESSOR_UNAVAILABLE` without Imagick HEIF). A video container with no picture is encoded as audio. `recipe_id` is `media-library` |
+| `web-optimized` | image, video, audio | Image: WebP `thumbnail` (width `thumbnailWidth`), `optimized` (1280), `hd` (1920), without enlargement. Video: still `thumbnail`, `optimized` at 720, `hd` only when source height is above 720 and `videoMaxOutputHeight` is at least 1080. Audio: AAC `optimized`. A video container with no picture is encoded as audio and `detected_mime` becomes `audio/webm` |
 | `thumbnail` | image | WebP `thumbnail` at `thumbnailWidth`, contain, no enlargement |
 | `avatar` | image | `avatar` 512 cover |
 | `og-image` | image | Version name `og`, 1200×630 cover |

@@ -12,8 +12,8 @@ final class ListQuery
     {
         $types = self::strings($query['type'] ?? ($query['types'] ?? null));
         foreach ($types as $type) {
-            if (!in_array($type, ['image', 'video', 'document', 'audio'], true)) {
-                throw \Filevora\fail('LIST_QUERY_INVALID', ['message' => 'type must be image, video, document, or audio.']);
+            if (!in_array($type, ['image', 'video', 'document', 'audio', 'text'], true)) {
+                throw \Filevora\fail('LIST_QUERY_INVALID', ['message' => 'type must be image, video, document, audio, or text.']);
             }
         }
         $limit = self::int($query['limit'] ?? 20, 'limit', 1, 100) ?? 20;
@@ -65,6 +65,8 @@ final class ListQuery
             'tagCategory' => self::text($query['tagCategory'] ?? null),
             'descriptionStatus' => $description,
             'hasDescription' => $has,
+            'favorited' => self::flag($query, 'favorited') ?? false,
+            'includeHidden' => self::flag($query, 'includeHidden') ?? false,
             'cursor' => self::text($query['cursor'] ?? null),
             'createdFrom' => self::text($query['createdFrom'] ?? ($query['createdAfter'] ?? null)),
             'createdTo' => self::text($query['createdTo'] ?? null),
@@ -93,6 +95,25 @@ final class ListQuery
         }
 
         return $out;
+    }
+
+    /** @param array<string, mixed> $query */
+    private static function flag(array $query, string $key): ?bool
+    {
+        if (!array_key_exists($key, $query) || $query[$key] === null || $query[$key] === '') {
+            return null;
+        }
+        $raw = $query[$key];
+        if (is_bool($raw)) {
+            return $raw;
+        }
+        if ($raw === 'true' || $raw === '1' || $raw === 1) {
+            return true;
+        }
+        if ($raw === 'false' || $raw === '0' || $raw === 0) {
+            return false;
+        }
+        throw \Filevora\fail('LIST_QUERY_INVALID', ['message' => $key . ' must be true or false.']);
     }
 
     private static function text(mixed $value): ?string

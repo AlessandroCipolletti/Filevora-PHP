@@ -2,6 +2,8 @@
 
 Use Filevora when the application needs private uploads, a stored original, later derivatives, and short-lived delivery, and that behavior should live in a library the host already runs.
 
+Also use it when the host needs product fields on assets without a second file stack: string `attrs`, manual tags, favorites, library hide, text-only assets, the `media-library` HD/STD/SD ladder, proxy URLs that always stream through Filevora, or short download tickets. Start at [host-integration.md](host-integration.md).
+
 Do not use Filevora for:
 
 - a hosted upload account, billing, or a customer dashboard

@@ -29,6 +29,7 @@ final class Doctor
         $meta = $this->metadata();
         $checks[] = $this->check('metadata', true, $meta ? 'pass' : 'fail', $meta ? 'Metadata is reachable.' : 'The database is unreachable.', $meta ? null : 'DOCTOR_DATABASE_UNREACHABLE');
         $checks[] = $this->redis();
+        $checks[] = $this->deliveryCache();
         $ffmpeg = (string) $this->files->config['processing']['ffmpegPath'];
         $ffprobe = (string) $this->files->config['processing']['ffprobePath'];
         $ffmpegOk = Media::available($ffmpeg);
@@ -155,5 +156,21 @@ final class Doctor
         $ok = is_string($line) && str_contains($line, 'PONG');
 
         return $this->check('redis', true, $ok ? 'pass' : 'fail', $ok ? 'Redis answered PONG.' : 'Redis did not answer PONG.', $ok ? null : 'DOCTOR_REDIS_UNREACHABLE');
+    }
+
+    /** @return array<string, mixed> */
+    private function deliveryCache(): array
+    {
+        $enabled = (bool) ($this->files->config['delivery']['urlCacheEnabled'] ?? true);
+        $redis = (string) ($this->files->config['queue']['redisUrl'] ?? '') !== '';
+        $active = $enabled && $redis;
+
+        return $this->check(
+            'delivery-url-cache',
+            false,
+            'pass',
+            $active ? 'Delivery URL cache uses Redis under filevora:delivery:.' : 'Delivery URL cache is off.',
+            null,
+        );
     }
 }

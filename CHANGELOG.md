@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Added
+
+- Host attributes on upload, import, direct upload, and text assets. `patchAttrs` merges or replaces them. Keys that start with `filevora` stay internal. A record exposes `attrs`, `libraryHidden`, `textContent`, and `favorited` in stored mode.
+- Manual tags: `replaceTags`, `addTags`, and `removeTags`. Stored mode only. Gemini descriptions replace only tags they wrote.
+- Favorites (`setFavorite`) and library hiding (`setLibraryHidden`). List filters `favorited` and `includeHidden`. `type=text` matches a text asset.
+- `createTextAsset` and `POST /files/text`. No object bytes and no encode job. The original delivery URL serves the stored text. `getDeliveryUrls` works for text assets. `asset.kind` is `text`.
+- `signProxyUrl` (`Content-Disposition: inline`) and `mintDownloadTicket` (attachment, 30–600 seconds, default 120). Delivery tokens may carry `disp`.
+- Optional Redis cache of ready delivery maps under `filevora:delivery:`. `FILEVORA_DELIVERY_URL_CACHE_ENABLED` and `FILEVORA_DELIVERY_URL_CACHE_TTL_SECONDS`. A cache failure does not fail delivery.
+- Preset `media-library`: image HD PNG plus STD and SD WebP, audio MP3 ladder, video MP4 ladder with thumbs, alpha WebM, and an audio-only track. HEIC/HEIF is converted with Imagick. A video container with no picture is treated as audio.
+- `filevora_asset_favorites`, plus `library_hidden` and `text_content` on assets and `origin` on tags.
+- Agent host-integration guide and `llms.txt` for automatic integrators.
+
+### Changed
+
+- Tag list filters need stored mode and no longer need a Gemini key. `q`, `descriptionStatus`, and `hasDescription` still need the key (`DESCRIPTION_REQUIRES_DATABASE` in lite, `DESCRIPTION_NOT_CONFIGURED` when the key is missing).
+- JSON bodies are parsed for PUT and PATCH. `PUT /sessions/:id/parts/:n` stays a streamed upload. `DELETE` parses JSON only for `/tags`.
+
 ## 0.3.0 - 2026-12-03
 
 ### Added

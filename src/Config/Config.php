@@ -225,6 +225,8 @@ final class Config
             'delivery' => [
                 'urlTtlSeconds' => (int) ($merged['delivery']['urlTtlSeconds'] ?? ($s3['signedUrlTtlSeconds'] ?? 900)),
                 'accessLoggingEnabled' => (bool) ($merged['delivery']['accessLoggingEnabled'] ?? false),
+                'urlCacheEnabled' => self::deliveryCacheEnabled($merged),
+                'urlCacheTtlSeconds' => self::deliveryCacheTtl($merged),
             ],
             'diagnostics' => [
                 'format' => 'structured',
@@ -525,6 +527,14 @@ final class Config
         if ($log !== null) {
             $del['accessLoggingEnabled'] = $log;
         }
+        if (isset($env['FILEVORA_DELIVERY_URL_CACHE_ENABLED']) && $env['FILEVORA_DELIVERY_URL_CACHE_ENABLED'] !== '') {
+            $flag = strtolower(trim($env['FILEVORA_DELIVERY_URL_CACHE_ENABLED']));
+            $del['urlCacheEnabled'] = !in_array($flag, ['0', 'false', 'off', 'no'], true);
+        }
+        $cacheTtl = $int($env, 'FILEVORA_DELIVERY_URL_CACHE_TTL_SECONDS');
+        if ($cacheTtl !== null) {
+            $del['urlCacheTtlSeconds'] = $cacheTtl;
+        }
         if ($del !== []) {
             $opt['delivery'] = $del;
         }
@@ -690,6 +700,25 @@ final class Config
         }
 
         return $base;
+    }
+
+    /** @param array<string, mixed> $merged */
+    private static function deliveryCacheEnabled(array $merged): bool
+    {
+        $value = $merged['delivery']['urlCacheEnabled'] ?? true;
+
+        return (bool) $value;
+    }
+
+    /** @param array<string, mixed> $merged */
+    private static function deliveryCacheTtl(array $merged): int
+    {
+        $parsed = (int) ($merged['delivery']['urlCacheTtlSeconds'] ?? 300);
+        if ($parsed >= 30 && $parsed <= 86400) {
+            return $parsed;
+        }
+
+        return 300;
     }
 
     /** @param array<string, mixed> $merged */

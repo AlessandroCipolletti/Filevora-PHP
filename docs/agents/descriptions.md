@@ -29,7 +29,7 @@ When a description was requested, the progress snapshot (JSON and SSE) carries a
 
 The SSE stream and `watchProgress` stay open until `description.terminal` is true, and close at the end of processing for assets without a request. They also close when processing ends as `failed`, `quarantined` or `deleted`, because no description follows. A client that stops reading simply disconnects as before.
 
-Two signed webhooks report the end of the description: `description.completed` and `description.failed`. They use the same target, signature and retry rules as the other events (see [webhooks.md](webhooks.md)), and the body is the progress snapshot including `description`. A description that is `done` always has its tags and embedding stored. An embedding failure does not fail the description. The asset then has no embedding and `semanticSearch` skips it.
+Two signed webhooks report the end of the description: `description.completed` and `description.failed`. They use the same target, signature and retry rules as the other events (see [webhooks.md](webhooks.md)), and the body is the progress snapshot including `description`. A description that is `done` always has its tags and embedding stored. Gemini replaces only tags whose `origin` is null or `gemini`, then inserts `origin=gemini`. Manual tags stay. An embedding failure does not fail the description. The asset then has no embedding and `semanticSearch` skips it.
 
 A safety scan that rejects an asset (`MALWARE_DETECTED` or `MALWARE_SCAN_FAILED`) does not call `maybeDescribe`. The bytes are never sent to Gemini.
 

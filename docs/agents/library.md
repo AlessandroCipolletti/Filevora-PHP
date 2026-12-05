@@ -29,8 +29,11 @@ Catch `Filevora\Errors\FileSdkError`. Use `Filevora\isFileSdkError($error)`.
 | `createDirectUpload($input, $ctx)` | S3 single or multipart grant |
 | `completeDirectUpload($sessionId, $input, $ctx)` | File record |
 | `createFromUrl($input, $ctx)` | File record. Sync mode: the record after the download. Worker mode: the queued snapshot, with the download as an `import` job. See [gaps.md](gaps.md) |
+| `createTextAsset($input, $ctx)` | File record. `text` required, at most 200000 characters. `bytes` is 0, `processingState` is `ready`, no job. Metadata `filevoraKind` is `text`. Optional `name` (default `note.txt`), `visibility`, `attrs` |
 
-`createUploadSession` input: `filename`, `mimeType`, `bytes` required. Optional: `checksum` (64 hex chars or `CHECKSUM_MISMATCH`), `idempotencyKey`, `preset`, `metadata`, `webhook` (`url` and `secret`), `visibility`, `describe`.
+`createUploadSession`, `createDirectUpload`, and `createFromUrl` accept `attrs` or `metadata`. `attrs` wins when both are set. Host keys are stored in `metadata_json`. Keys that start with `filevora` are rejected with `INVALID_CONFIG` and are added only by the library (`filevoraSource`, `filevoraImportUrl`, `filevoraWebhookUrl`, `filevoraWebhookSecret`, `filevoraKind`).
+
+`createUploadSession` input: `filename`, `mimeType`, `bytes` required. Optional: `checksum` (64 hex chars or `CHECKSUM_MISMATCH`), `idempotencyKey`, `preset`, `metadata`, `attrs`, `webhook` (`url` and `secret`), `visibility`, `describe`.
 
 Idempotency conflicts when `bytes`, lowercased MIME, or the sanitized filename differ. Same key and same declaration returns the existing session.
 
@@ -49,18 +52,28 @@ Part size default is 8388608. Schema minimum is 65536. Maximum parts is 10000. S
 | `delete($fileId, $ctx)` | `void`. Marks `deleted_at` and deletes objects under the asset prefix |
 | `semanticSearch($input, $ctx)` | Stored mode and a Gemini key. See [search.md](search.md) |
 
-A file record includes `id`, `tenantId`, `ownerId`, `originalName`, `declaredMime`, `detectedMime`, `bytes`, `checksum`, `visibility`, `uploadState`, `processingState`, `preset`, `metadata` (webhook secret removed), `variants`, and `asset`. `asset.kind` is `image`, `video`, `audio`, `pdf`, `office`, `tabular`, or `other`. `asset.processingStatus` maps `ready` to `completed`.
+A file record includes `id`, `tenantId`, `ownerId`, `originalName`, `declaredMime`, `detectedMime`, `bytes`, `checksum`, `visibility`, `uploadState`, `processingState`, `preset`, `metadata` (webhook secret removed), `attrs` (host string keys only), `tags` (`{tag, category}`), `libraryHidden`, `textContent`, `variants`, and `asset`. Stored mode with a principal also includes `favorited`. `asset.kind` is `image`, `video`, `audio`, `pdf`, `office`, `tabular`, `text`, or `other`. A text asset is `text`. `asset.processingStatus` maps `ready` to `completed`.
 
 ## Delivery
 
 | Method | Notes |
 | --- | --- |
-| `getDeliveryUrls($fileId, $options, $ctx)` | Needs `uploadState === verified`. `options['baseUrl']`, `options['expiresInSeconds']` (30–86400, default 900) |
-| `signUrl($assetId, $options, $ctx)` | `{url, expiresAt}`. `version` defaults to `_original`. Optional `download`, `ip`, `expiresIn`, `baseUrl` |
-| `openOriginal($token, $range = null, $ip = null)` | Unauthenticated. Range is `{start, end?}`. `body` is a PSR-7 `StreamInterface`; a range opens an exact-length stream with `openRange` |
+| `getDeliveryUrls($fileId, $options, $ctx)` | Needs `uploadState === verified` and either a checksum or stored text. `options['baseUrl']`, `options['expiresInSeconds']` (30–86400, default 900), `options['proxy']` (skip S3 presign). Ready results may be cached. See [access-control.md](access-control.md) |
+| `signUrl($assetId, $options, $ctx)` | `{url, expiresAt}`. `version` defaults to `_original`. Optional `download`, `ip`, `expiresIn`, `baseUrl`, `disposition` (`inline` or `attachment`) |
+| `signProxyUrl($assetId, $options, $ctx)` | Same return. Always HMAC, `disposition` forced to `inline` |
+| `mintDownloadTicket($assetId, $options, $ctx)` | Attachment URL. TTL 30–600, default 120. `filename` or the original name |
+| `openOriginal($token, $range = null, $ip = null)` | Unauthenticated. Range is `{start, end?}`. `body` is a PSR-7 `StreamInterface`; a range opens an exact-length stream with `openRange`. Text assets return `text_content` for the original version. The array includes `disposition` |
 | `openPublic($assetId, $version, $range = null)` | `DELIVERY_PRIVATE` unless visibility is `public` |
 | `setVisibility($assetId, $visibility, $ctx)` | `public` or `private`. Public requires `defaults.allowPublicFiles` |
-| `revokeUrls($assetId, $ctx)` | Rotates `url_salt`. Old tokens throw `DELIVERY_REVOKED` |
+| `revokeUrls($assetId, $ctx)` | Rotates `url_salt`. Old tokens throw `DELIVERY_REVOKED`. Drops the delivery URL cache |
+| `patchAttrs($assetId, $attrs, $ctx, $mode = 'merge')` | Merge or replace host attributes. At most 64 keys. Key `/^[A-Za-z0-9_.:-]{1,64}$/`, must not start with `filevora`. Each value is a string of at most 4000 characters. The JSON object is at most 32768 bytes. A bad bag is `INVALID_CONFIG` |
+| `replaceTags($assetId, $tags, $ctx)` | Stored mode. Replaces `origin=manual` tags only. See the tag rules below |
+| `addTags($assetId, $tags, $ctx)` | Stored mode. Inserts manual tags. A matching Gemini tag becomes manual |
+| `removeTags($assetId, $tags, $ctx)` | Stored mode. Deletes matching manual tags |
+| `setFavorite($assetId, $favorite, $ctx)` | Stored mode. Per principal inside the tenant |
+| `setLibraryHidden($assetId, $hidden, $ctx)` | Hides the asset from the default list |
+
+Manual tags: the name is lowercased and must match `/^[a-z0-9][a-z0-9_-]*$/` with length at most 64. Category defaults to `custom`. Allowed categories: `subject`, `action`, `style`, `purpose`, `emotion`, `kind`, `language`, `custom`. At most 32 tags. Duplicates collapse on `category:tag`. A bad tag is `INVALID_CONFIG`. Lite throws `FEATURE_REQUIRES_STORED_MODE`.
 
 ## Processing
 

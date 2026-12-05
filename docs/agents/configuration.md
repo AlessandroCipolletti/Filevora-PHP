@@ -25,6 +25,8 @@
 | `processing.spawn` | `on-demand` when worker mode, else `never` |
 | `processing.concurrency` | `2` |
 | `delivery.urlTtlSeconds` | `900` (allowed 30–86400) |
+| `delivery.urlCacheEnabled` | `true`. `FILEVORA_DELIVERY_URL_CACHE_ENABLED` of `0`, `false`, `off`, or `no` turns it off |
+| `delivery.urlCacheTtlSeconds` | `300` (allowed 30–86400; any other value becomes 300) |
 | `gemini.model` | `gemini-3.5-flash-lite` |
 | `gemini.embeddingModel` | `gemini-embedding-2` |
 | `gemini.embeddingDimensions` | `768` |
@@ -43,6 +45,7 @@ The resolver accepts both `FILES_*` and the `FILEVORA_*` names below. Common one
 - `FILES_S3_ENDPOINT`, `FILES_S3_REGION`, `FILES_S3_BUCKET`, `FILES_S3_ACCESS_KEY_ID`, `FILES_S3_SECRET_ACCESS_KEY`, `FILES_S3_SESSION_TOKEN`, `FILES_S3_FORCE_PATH_STYLE`
 - `FILEVORA_METADATA_MODE`, `FILEVORA_DATABASE_URL`, `FILES_POSTGRES_URL`, `FILES_SQLITE_PATH`, `FILES_POSTGRES_SCHEMA`, `FILEVORA_AUTO_MIGRATE`
 - `REDIS_URL`, `FILES_REDIS_URL`
+- `FILEVORA_DELIVERY_URL_CACHE_ENABLED`, `FILEVORA_DELIVERY_URL_CACHE_TTL_SECONDS`
 - `FILES_PROCESSING_MODE`, `FILES_WORKER_AUTOSPAWN`, `FILES_FFMPEG_PATH`, `FILES_FFPROBE_PATH`
 - `FILES_DEFAULT_PRESET`, `FILES_THUMBNAIL_WIDTH`, `FILES_MAX_FILE_BYTES`, `FILES_ALLOWED_MIME_TYPES`, `FILES_ALLOW_PUBLIC_FILES`, `FILEVORA_DEFAULT_VISIBILITY`
 - `FILEVORA_SIGNING_SECRET` or `FILES_SIGNING_SECRET` (one secret, or comma-separated; each at least 16 characters; index 0 signs, all verify)

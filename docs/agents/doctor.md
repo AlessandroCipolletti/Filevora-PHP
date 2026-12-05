@@ -16,6 +16,7 @@
 | `storage` | yes | Put, get, and delete `.filevora/doctor-{hex}.txt` |
 | `metadata` | yes | Lite always passes. Stored runs `migrate()` |
 | `redis` | no when unset | Unset is `warn` / `DOCTOR_REDIS_UNSET` (filesystem queue). Set and required: TCP PING must return PONG or `DOCTOR_REDIS_UNREACHABLE` |
+| `delivery-url-cache` | no | Always pass. The message says whether the Redis delivery map under `filevora:delivery:` is on |
 | `ffmpeg`, `ffprobe` | no | Missing is `fail` but not required, so `ok` can stay true |
 | `ffmpeg-webp` | no | `warn` / `DOCTOR_FFMPEG_WEBP` when libwebp is absent |
 | `pdftoppm` | no | `warn` / `DOCTOR_PDFTOPPM_MISSING` |

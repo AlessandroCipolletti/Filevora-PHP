@@ -6,7 +6,7 @@ Visibility is `private` or `public`. Default is `private`. Public upload or `set
 
 ## Tokens
 
-Delivery token: `base64url(json) + "." + base64url(HMAC-SHA256 of that base64url text)`. JSON keys in order: `f` (asset id), `n` (version), `exp` (unix seconds), `s` (`url_salt`), optional `d` (download name), optional `ip`.
+Delivery token: `base64url(json) + "." + base64url(HMAC-SHA256 of that base64url text)`. JSON keys in order: `f` (asset id), `n` (version), `exp` (unix seconds), `s` (`url_salt`), optional `d` (download name), optional `ip`, optional `disp` (`inline` or `attachment`).
 
 `Tokens::sign` and `Tokens::verify` are the primitives. `verify` tries every secret with `hash_equals`. Non-production with no configured secret uses `filevora-test-signing-secret`. Production with no secret fails at sign time with `DELIVERY_MALFORMED`.
 
@@ -20,6 +20,10 @@ TTL is 30–86400 seconds. Default 900.
 
 S3 originals in `getDeliveryUrls` are presigned S3 URLs. Variants still use `/content` tokens. Filesystem originals use `/content`.
 
-`signUrl` options: `version` (`_original` maps to token name `original`), `expiresIn`, `baseUrl`, `download`, `ip`.
+`signUrl` options: `version` (`_original` maps to token name `original`), `expiresIn`, `baseUrl`, `download`, `ip`, `disposition` (`inline` or `attachment`).
 
-Signed responses are `attachment` and `Cache-Control: private, no-store`. Public responses are `inline` and `max-age=60`.
+`signProxyUrl` forces `disposition: inline` and always returns an HMAC `/content` URL, including when storage is S3. `mintDownloadTicket` forces `attachment`. Its TTL is 30–600 seconds and defaults to 120. `filename` becomes the download name. When it is omitted, the original name is used.
+
+`GET /content/:token` uses the claim `disp`. A token with no `disp` is `attachment`. Public responses are `inline` and `max-age=60`. Signed responses use `Cache-Control: private, no-store`.
+
+A text asset has no object. `openOriginal` serves `text_content` as `text/plain; charset=utf-8` when the version is `original` or `_original`. A range slices those bytes.

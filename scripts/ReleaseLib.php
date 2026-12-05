@@ -276,7 +276,7 @@ final class ReleaseLib
         'docs/agents/capabilities.json',
     ];
 
-    private const ALLOWED_TOP_LEVEL_FILES = ['LICENSE', 'README.md', 'CHANGELOG.md', 'AGENTS.md', 'composer.json'];
+    private const ALLOWED_TOP_LEVEL_FILES = ['LICENSE', 'README.md', 'CHANGELOG.md', 'AGENTS.md', 'llms.txt', 'composer.json'];
     private const ALLOWED_TOP_LEVEL_DIRS = ['bin', 'src', 'docs'];
 
     /**

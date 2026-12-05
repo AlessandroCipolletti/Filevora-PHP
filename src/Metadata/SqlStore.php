@@ -133,7 +133,9 @@ final class SqlStore implements Store
               description_error TEXT,
               described_at TEXT,
               description_model TEXT,
-              describe_requested INTEGER NOT NULL DEFAULT 0
+              describe_requested INTEGER NOT NULL DEFAULT 0,
+              library_hidden INTEGER NOT NULL DEFAULT 0,
+              text_content TEXT
             )',
         );
         $this->pdo->exec(
@@ -159,7 +161,17 @@ final class SqlStore implements Store
               asset_id ' . $id . ' NOT NULL,
               tag ' . $tenant . ' NOT NULL,
               category ' . $tenant . ' NOT NULL,
+              origin ' . ($this->dialect === 'mysql' ? "VARCHAR(32) NOT NULL DEFAULT 'manual'" : "TEXT NOT NULL DEFAULT 'manual'") . ',
               PRIMARY KEY (asset_id, category, tag)
+            )',
+        );
+        $this->pdo->exec(
+            'CREATE TABLE IF NOT EXISTS filevora_asset_favorites (
+              tenant_id ' . $tenant . ' NOT NULL,
+              principal_id ' . $tenant . ' NOT NULL,
+              asset_id ' . $id . ' NOT NULL,
+              created_at ' . $stamp . ' NOT NULL ' . $def("''") . ',
+              PRIMARY KEY (tenant_id, principal_id, asset_id)
             )',
         );
         $blob = $this->dialect === 'postgres' ? 'BYTEA' : 'BLOB';
@@ -205,6 +217,8 @@ final class SqlStore implements Store
             'described_at TEXT',
             'description_model TEXT',
             'describe_requested INTEGER DEFAULT 0',
+            'library_hidden INTEGER DEFAULT 0',
+            'text_content TEXT',
         ] as $column) {
             try {
                 $this->pdo->exec('ALTER TABLE filevora_assets ADD COLUMN ' . $column);
@@ -215,6 +229,16 @@ final class SqlStore implements Store
                         // Ignore add-column races. A missing column would fail the next query.
                     }
                 }
+            }
+        }
+        $origin = $this->dialect === 'mysql'
+            ? "origin VARCHAR(32) NOT NULL DEFAULT 'manual'"
+            : "origin TEXT DEFAULT 'manual'";
+        try {
+            $this->pdo->exec('ALTER TABLE filevora_asset_tags ADD COLUMN ' . $origin);
+        } catch (\PDOException $error) {
+            if (!preg_match('/duplicate|already exists/i', $error->getMessage()) && !str_contains(strtolower($error->getMessage()), 'duplicate column')) {
+                // A missing column fails the next tag write. Ignore add-column races.
             }
         }
         $this->migrated = true;
@@ -400,11 +424,79 @@ final class SqlStore implements Store
         return (int) ($row['total'] ?? 0);
     }
 
-    public function replaceTags(string $assetId, array $tags): void
+    public function replaceTags(string $assetId, array $tags, string $origin = 'gemini'): void
     {
-        $this->exec('DELETE FROM filevora_asset_tags WHERE asset_id = ?', [$assetId]);
+        if ($origin === 'manual') {
+            $this->exec("DELETE FROM filevora_asset_tags WHERE asset_id = ? AND origin = 'manual'", [$assetId]);
+            $stored = 'manual';
+        } else {
+            $this->exec("DELETE FROM filevora_asset_tags WHERE asset_id = ? AND (origin IS NULL OR origin = 'gemini')", [$assetId]);
+            $stored = 'gemini';
+        }
         foreach ($tags as $tag) {
-            $this->exec('INSERT INTO filevora_asset_tags (asset_id, tag, category) VALUES (?,?,?)', [$assetId, $tag['tag'], $tag['category']]);
+            $this->insertTag($assetId, (string) $tag['tag'], (string) $tag['category'], $stored);
+        }
+    }
+
+    public function addManualTags(string $assetId, array $tags): void
+    {
+        foreach ($tags as $tag) {
+            $this->insertTag($assetId, (string) $tag['tag'], (string) $tag['category'], 'manual');
+        }
+    }
+
+    public function removeManualTags(string $assetId, array $tags): void
+    {
+        foreach ($tags as $tag) {
+            $this->exec(
+                "DELETE FROM filevora_asset_tags WHERE asset_id = ? AND category = ? AND tag = ? AND origin = 'manual'",
+                [$assetId, $tag['category'], $tag['tag']],
+            );
+        }
+    }
+
+    public function setFavorite(string $tenantId, string $principalId, string $assetId, bool $favorite): void
+    {
+        if ($favorite) {
+            try {
+                $this->exec(
+                    'INSERT INTO filevora_asset_favorites (tenant_id, principal_id, asset_id, created_at) VALUES (?,?,?,?)',
+                    [$tenantId, $principalId, $assetId, Support::nowIso()],
+                );
+            } catch (\PDOException) {
+                // The primary key already records this favorite.
+            }
+
+            return;
+        }
+        $this->exec(
+            'DELETE FROM filevora_asset_favorites WHERE tenant_id = ? AND principal_id = ? AND asset_id = ?',
+            [$tenantId, $principalId, $assetId],
+        );
+    }
+
+    public function isFavorite(string $tenantId, string $principalId, string $assetId): bool
+    {
+        return $this->one(
+            'SELECT asset_id FROM filevora_asset_favorites WHERE tenant_id = ? AND principal_id = ? AND asset_id = ?',
+            [$tenantId, $principalId, $assetId],
+        ) !== null;
+    }
+
+    private function insertTag(string $assetId, string $tag, string $category, string $origin): void
+    {
+        try {
+            $this->exec(
+                'INSERT INTO filevora_asset_tags (asset_id, tag, category, origin) VALUES (?,?,?,?)',
+                [$assetId, $tag, $category, $origin],
+            );
+        } catch (\PDOException) {
+            if ($origin === 'manual') {
+                $this->exec(
+                    "UPDATE filevora_asset_tags SET origin = 'manual' WHERE asset_id = ? AND category = ? AND tag = ?",
+                    [$assetId, $category, $tag],
+                );
+            }
         }
     }
 

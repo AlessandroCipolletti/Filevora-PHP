@@ -64,7 +64,9 @@ Lite is the default: JSON cards under `{storageRoot}/.filevora/`. No database.
 
 Stored mode starts when `FILEVORA_DATABASE_URL` or `metadata.url` is set: `postgres://`, `postgresql://`, `mysql://`, `mariadb://` (opened as MySQL), `sqlite://`, or a SQLite path. `FILEVORA_METADATA_MODE=lite` forces lite and drops the URL. Stored without a URL throws `INVALID_CONFIG`.
 
-`php bin/filevora migrate` creates the tables in stored mode and throws `FEATURE_REQUIRES_STORED_MODE` in lite. Auto-migrate is on unless `FILEVORA_AUTO_MIGRATE` is false.
+`php bin/filevora migrate` creates the tables in stored mode and throws `FEATURE_REQUIRES_STORED_MODE` in lite. Auto-migrate is on unless `FILEVORA_AUTO_MIGRATE` is false. Migrate creates `filevora_assets`, `filevora_asset_versions`, `filevora_asset_tags`, `filevora_asset_favorites`, and `filevora_asset_embeddings`.
+
+When you are wiring Filevora into a product (attrs, tags, favorites, `media-library`, proxy URLs), continue with [host-integration.md](host-integration.md).
 
 ## Binaries this package does not install
 

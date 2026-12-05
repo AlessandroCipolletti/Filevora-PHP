@@ -50,11 +50,26 @@ interface Store
 
     public function sumBytes(string $tenantId): int;
 
+    /**
+     * Replaces tags of one origin. `gemini` deletes rows whose origin is null or gemini.
+     * `manual` deletes only origin `manual`. The other origin is left in place.
+     *
+     * @param list<array{tag:string,category:string}> $tags
+     */
+    public function replaceTags(string $assetId, array $tags, string $origin = 'gemini'): void;
+
     /** @param list<array{tag:string,category:string}> $tags */
-    public function replaceTags(string $assetId, array $tags): void;
+    public function addManualTags(string $assetId, array $tags): void;
+
+    /** @param list<array{tag:string,category:string}> $tags */
+    public function removeManualTags(string $assetId, array $tags): void;
 
     /** @return list<array{tag:string,category:string}> */
     public function tags(string $assetId): array;
+
+    public function setFavorite(string $tenantId, string $principalId, string $assetId, bool $favorite): void;
+
+    public function isFavorite(string $tenantId, string $principalId, string $assetId): bool;
 
     /** @param array<string, mixed> $row embedding is a binary string */
     public function putEmbedding(array $row): void;

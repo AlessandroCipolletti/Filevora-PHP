@@ -4,10 +4,12 @@ This repository is the PHP SDK. Read this file first. Then open only the doc for
 
 There is no Filevora account, API key, billing, dashboard, or hosted control plane in this package. `provider: "managed"` and `provider: "hybrid"` throw `FEATURE_NOT_AVAILABLE`. Do not add those.
 
+An agent integrating Filevora into another application starts at [llms.txt](llms.txt) and [docs/agents/host-integration.md](docs/agents/host-integration.md). This file is for changing the SDK itself.
+
 ## Read order
 
 1. [docs/agents/capabilities.json](docs/agents/capabilities.json) before you tell a user a feature works. `tested` means a PHPUnit test with `#[Group('cap:<name>')]` asserts it. `implemented` means the code path exists and no test asserts it. `partial` means the code is incomplete. `unsupported` means do not offer it.
-2. The task doc under `docs/agents/`. The index is [docs/agents/README.md](docs/agents/README.md).
+2. For a host app: [docs/agents/host-integration.md](docs/agents/host-integration.md). For any other task: the matching file under [docs/agents/](docs/agents/README.md).
 3. The PHP file named in that doc. The source wins over this prose when they disagree.
 
 ## Requirements and commands

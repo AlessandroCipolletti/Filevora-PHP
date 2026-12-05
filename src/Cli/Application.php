@@ -344,7 +344,7 @@ PHP;
                     ['name' => 'manifest_lookup', 'description' => 'Return the Filevora capability manifest.'],
                     ['name' => 'validate_config', 'description' => 'Resolve and redact configuration.'],
                     ['name' => 'doctor', 'description' => 'Run health checks.'],
-                    ['name' => 'list_files', 'description' => 'Validate GET /files filters and return the query to send. Does not open the database. Description filters need stored mode and FILEVORA_GEMINI_API_KEY.'],
+                    ['name' => 'list_files', 'description' => 'Validate GET /files filters and return the query to send. Does not open the database. Tag filters need stored mode. Description text filters need stored mode and FILEVORA_GEMINI_API_KEY.'],
                     ['name' => 'semantic_search_assets', 'description' => 'Semantic search over described assets. Returns { items, nextCursor, meta }. tenantId and query are required.'],
                 ]],
                 'tools/call' => self::mcpCall((string) ($message['params']['name'] ?? ''), is_array($message['params']['arguments'] ?? null) ? $message['params']['arguments'] : []),

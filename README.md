@@ -1,6 +1,6 @@
 # Filevora for PHP
 
-Agents: read [AGENTS.md](AGENTS.md) first, then [docs/agents/README.md](docs/agents/README.md). Feature status is in [docs/agents/capabilities.json](docs/agents/capabilities.json). Limits that are easy to over-claim are in [docs/agents/gaps.md](docs/agents/gaps.md).
+Agents: start at [llms.txt](llms.txt) or [AGENTS.md](AGENTS.md). To add Filevora to another app, read [docs/agents/host-integration.md](docs/agents/host-integration.md). The task index is [docs/agents/README.md](docs/agents/README.md). Feature status is in [docs/agents/capabilities.json](docs/agents/capabilities.json). Limits that are easy to over-claim are in [docs/agents/gaps.md](docs/agents/gaps.md).
 
 Filevora is a headless PHP SDK for the file lifecycle: resumable upload, private storage, background derivatives, and short-lived delivery. It runs inside your application. There is no Filevora account, API key, or hosted control plane.
 
@@ -239,7 +239,7 @@ The full list is [docs/agents/gaps.md](docs/agents/gaps.md). The short version:
 - The queue is Redis lists plus JSON job documents (plus `filevora:progress:{fileId}` hashes for live progress/PIDs), or a filesystem queue when Redis is unset. `config.queue.driver` is the string `bullmq`, but the worker does not use BullMQ keys.
 - `processing.mode = sync` runs only when `env` is `test`. Production uploads run in a separate background worker (`php bin/filevora worker`, or auto-spawned when `processing.spawn` is `auto`/`on-demand` on filesystem storage).
 - URL import in worker mode returns the asset while the download is queued. In sync mode the download finishes before the method returns.
-- List filters for mime, dates, duration, dimensions, text, and tags apply. Description-backed filters need stored mode and a Gemini key. See [docs/agents/list.md](docs/agents/list.md).
+- List filters for mime, dates, duration, dimensions, text, and tags apply. Tag filters need stored mode. Description search needs stored mode and a Gemini key. See [docs/agents/list.md](docs/agents/list.md).
 - `shutdownGraceMs` is not enforced on worker stop, though `cancelJob` sends `SIGTERM` to any active FFmpeg runner PID recorded for the file.
 - `Filevora\Client\UploadClient` uploads from PHP and supports `list`, `semanticSearch`, `progress($fileId)`, and `watchProgress($fileId, $onEvent)`.
 - Doctor checks PHP `>= 8.2` among other host dependencies.

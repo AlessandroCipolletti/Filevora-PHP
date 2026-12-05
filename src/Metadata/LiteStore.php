@@ -22,7 +22,7 @@ final class LiteStore implements Store
     private array $parts = [];
     /** @var array<string, array<string, mixed>> */
     private array $variants = [];
-    /** @var array<string, list<array{tag:string,category:string}>> */
+    /** @var array<string, list<array{tag:string,category:string,origin?:string|null}>> */
     private array $tags = [];
     private bool $loaded = false;
     private ?string $generation = null;
@@ -194,14 +194,56 @@ final class LiteStore implements Store
         return $sum;
     }
 
-    public function replaceTags(string $assetId, array $tags): void
+    public function replaceTags(string $assetId, array $tags, string $origin = 'gemini'): void
     {
-        $this->tags[$assetId] = $tags;
+        $stored = $origin === 'manual' ? 'manual' : 'gemini';
+        $kept = [];
+        foreach ($this->tags[$assetId] ?? [] as $existing) {
+            $origin = $existing['origin'] ?? null;
+            $current = $origin === 'manual' || $origin === 'gemini' ? $origin : 'gemini';
+            if ($current === $stored) {
+                continue;
+            }
+            $kept[] = $existing;
+        }
+        foreach ($tags as $tag) {
+            $kept[] = [
+                'tag' => (string) $tag['tag'],
+                'category' => (string) $tag['category'],
+                'origin' => $stored,
+            ];
+        }
+        $this->tags[$assetId] = $kept;
+    }
+
+    public function addManualTags(string $assetId, array $tags): void
+    {
+        throw \Filevora\fail('FEATURE_REQUIRES_STORED_MODE', ['message' => 'Tags requires stored metadata mode.']);
+    }
+
+    public function removeManualTags(string $assetId, array $tags): void
+    {
+        throw \Filevora\fail('FEATURE_REQUIRES_STORED_MODE', ['message' => 'Tags requires stored metadata mode.']);
+    }
+
+    public function setFavorite(string $tenantId, string $principalId, string $assetId, bool $favorite): void
+    {
+        throw \Filevora\fail('FEATURE_REQUIRES_STORED_MODE', ['message' => 'Favorites requires stored metadata mode.']);
+    }
+
+    public function isFavorite(string $tenantId, string $principalId, string $assetId): bool
+    {
+        return false;
     }
 
     public function tags(string $assetId): array
     {
-        return $this->tags[$assetId] ?? [];
+        $out = [];
+        foreach ($this->tags[$assetId] ?? [] as $tag) {
+            $out[] = ['tag' => (string) $tag['tag'], 'category' => (string) $tag['category']];
+        }
+
+        return $out;
     }
 
     public function putEmbedding(array $row): void

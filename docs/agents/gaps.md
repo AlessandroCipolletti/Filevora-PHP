@@ -48,9 +48,9 @@ Descriptions run automatically and report progress (see [descriptions.md](descri
 
 ## List and search
 
-`ListQuery::parse` accepts the keys in [docs/agents/list.md](list.md). Applied without a description gate: `type`, `visibility`, `preset`, `status`, `filename`, `sizeMin`, `sizeMax`, `mime`, `createdFrom`, `createdTo`, `updatedFrom`, `updatedTo`, `durationMin`, `durationMax`, `widthMin`, `heightMin`, `sort`, `order`, `limit`, and `cursor`.
+`ListQuery::parse` accepts the keys in [docs/agents/list.md](list.md). Applied without a description gate: `type` (including `text`), `visibility`, `preset`, `status`, `filename`, `sizeMin`, `sizeMax`, `mime`, `createdFrom`, `createdTo`, `updatedFrom`, `updatedTo`, `durationMin`, `durationMax`, `widthMin`, `heightMin`, `includeHidden`, `sort`, `order`, `limit`, and `cursor`. `favorited` is the same list, and lite throws `FEATURE_REQUIRES_STORED_MODE`.
 
-`q`, `tags`, `tagsAll`, `tagCategory`, `descriptionStatus`, and `hasDescription` are applied only in stored mode with `FILEVORA_GEMINI_API_KEY` set. Without both, they throw `LIST_QUERY_INVALID`. `q` requires every word to match the short or long description.
+`tags`, `tagsAll`, and `tagCategory` need stored mode and throw `DESCRIPTION_REQUIRES_DATABASE` in lite. They do not need a Gemini key. `q`, `descriptionStatus`, and `hasDescription` need stored mode and `FILEVORA_GEMINI_API_KEY`. Lite throws `DESCRIPTION_REQUIRES_DATABASE`. Stored mode without a key throws `DESCRIPTION_NOT_CONFIGURED`. `q` requires every word to match the short or long description.
 
 `semanticSearch` reads `cursor`. The cursor is tied to the query, `minScore`, `maxResults`, filters, model, and dimensions. A mismatch throws `SEMANTIC_SEARCH_QUERY_INVALID`. It needs stored mode and a Gemini key. The tests stub the embedding call.
 
@@ -83,3 +83,9 @@ Object key: `{sha256(tenantId) hex, first 32 chars}/{assetId}_{safeVersion}.{saf
 Non-production delivery with no signing secret uses the literal `filevora-test-signing-secret`. Production requires a secret of at least 16 characters.
 
 `GET /content/:token` and `GET /public/:assetId/:version` do not require a principal. `POST /sessions/:id/complete` returns `{ "file": ... }`. Abort returns `{ "aborted": true }`. Delete returns `{ "deleted": true }`.
+
+`signProxyUrl` is always an HMAC `/content` URL with `Content-Disposition: inline`. `mintDownloadTicket` is an attachment URL whose TTL is 30–600 seconds (default 120). A claim without `disp` stays `attachment`.
+
+Ready `getDeliveryUrls` maps may be cached in Redis under `filevora:delivery:` when `delivery.urlCacheEnabled` is true (the default) and `REDIS_URL` is set. TTL is the smaller of the request TTL and `delivery.urlCacheTtlSeconds` (default 300, allowed 30–86400; anything else becomes 300). The cache is dropped on revoke, visibility change, delete, and when a preset finishes. A Redis error or a missing URL does not fail delivery. `rediss://` is not supported. The cache is off when `FILEVORA_DELIVERY_URL_CACHE_ENABLED` is `0`, `false`, `off`, or `no`.
+
+HEIC and HEIF need Imagick built with libheif. Otherwise ingest throws `PROCESSOR_UNAVAILABLE`. The image `media-library` ladder is covered by a test. The video and audio ladders are implemented in [src/Processors/MediaLibrary.php](../../src/Processors/MediaLibrary.php) and are not asserted against a real ffmpeg encode. Alpha detection walks a GD thumbnail. A video MIME with no picture size and an audio codec is treated as audio.

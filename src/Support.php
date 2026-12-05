@@ -7,7 +7,7 @@ namespace Filevora;
 /** Shared ids, time, encoding, and redaction. */
 final class Support
 {
-    public const VERSION = '0.3.0';
+    public const VERSION = '0.4.0';
     public const JOB_SCHEMA_VERSION = 1;
     public const METADATA_EXPORT_VERSION = 1;
 
@@ -155,17 +155,21 @@ final class Support
         return $clean === '' ? 'download' : $clean;
     }
 
-    /** @param mixed $input Null, or a flat object of at most 32 string values. */
+    /**
+     * Host attribute bag. At most 64 keys. A key starting with `filevora` is reserved.
+     *
+     * @param mixed $input Null, or a flat object of string values.
+     */
     public static function metadataObject(mixed $input): string
     {
-        if ($input === null) {
+        if ($input === null || $input === []) {
             return '{}';
         }
-        if (!is_array($input)) {
+        if (!is_array($input) || array_is_list($input)) {
             throw fail('INVALID_CONFIG', ['message' => 'metadata must be an object of strings.']);
         }
-        if (count($input) > 32) {
-            throw fail('INVALID_CONFIG', ['message' => 'metadata accepts at most 32 keys.']);
+        if (count($input) > 64) {
+            throw fail('INVALID_CONFIG', ['message' => 'metadata accepts at most 64 keys.']);
         }
         $out = [];
         foreach ($input as $key => $value) {
@@ -173,17 +177,39 @@ final class Support
             if (!preg_match('/^[A-Za-z0-9_.:-]{1,64}$/', $name)) {
                 throw fail('INVALID_CONFIG', ['message' => 'metadata key "' . $name . '" is not allowed.']);
             }
-            if (!is_string($value) || strlen($value) > 500) {
-                throw fail('INVALID_CONFIG', ['message' => 'metadata values must be strings of at most 500 characters.']);
+            if (str_starts_with($name, 'filevora')) {
+                throw fail('INVALID_CONFIG', ['message' => 'metadata key "' . $name . '" is reserved.']);
+            }
+            if (!is_string($value) || strlen($value) > 4000) {
+                throw fail('INVALID_CONFIG', ['message' => 'metadata values must be strings of at most 4000 characters.']);
             }
             $out[$name] = $value;
         }
         $json = self::json($out);
-        if (strlen($json) > 8000) {
-            throw fail('INVALID_CONFIG', ['message' => 'metadata JSON must be at most 8000 characters.']);
+        if (strlen($json) > 32768) {
+            throw fail('INVALID_CONFIG', ['message' => 'metadata JSON must be at most 32768 characters.']);
         }
 
         return $json;
+    }
+
+    /**
+     * Host keys only. SDK keys (`filevora*`) stay internal.
+     *
+     * @param array<array-key, mixed> $metadata
+     * @return array<string, string>
+     */
+    public static function publicAttrs(array $metadata): array
+    {
+        $attrs = [];
+        foreach ($metadata as $key => $value) {
+            if (!is_string($key) || str_starts_with($key, 'filevora') || !is_string($value)) {
+                continue;
+            }
+            $attrs[$key] = $value;
+        }
+
+        return $attrs;
     }
 
     public static function timingEquals(string $known, string $given): bool

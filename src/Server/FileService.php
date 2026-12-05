@@ -24,6 +24,7 @@ use Filevora\Retention\Cleanup;
 use Filevora\Safety\Exif;
 use Filevora\Safety\Scanner;
 use Filevora\Search\Cursor;
+use Filevora\Security\DeliveryCache;
 use Filevora\Security\Tokens;
 use Filevora\Storage\FilesystemStorage;
 use Filevora\Storage\Keys;
@@ -418,7 +419,8 @@ final class FileService
         $tenant = $this->tenant($ctx);
         $fileId = Support::createId('file');
         $sessionId = Support::createId('upl');
-        $file = $this->newAsset($fileId, $tenant, (string) $ctx['principal']['id'], Support::sanitizeFilename((string) $input['filename']), $mime, $bytes, 'private', $preset, '{}', $now);
+        $metadata = $this->hostMetadataJson($input);
+        $file = $this->newAsset($fileId, $tenant, (string) $ctx['principal']['id'], Support::sanitizeFilename((string) $input['filename']), $mime, $bytes, 'private', $preset, $metadata, $now);
         $session = [
             'id' => $sessionId,
             'file_id' => $fileId,
@@ -434,7 +436,7 @@ final class FileService
             'declared_mime' => $mime,
             'filename' => $file['original_name'],
             'preset' => $preset,
-            'metadata_json' => '{}',
+            'metadata_json' => $metadata,
             'checksum' => null,
             'created_at' => $now,
             'parts_json' => '[]',
@@ -679,7 +681,7 @@ final class FileService
     {
         $row = $this->requireAsset($fileId, $ctx);
 
-        return $this->record($row, $options['detailed'] ?? true);
+        return $this->record($row, $options['detailed'] ?? true, (string) ($ctx['principal']['id'] ?? ''));
     }
 
     /** @param list<mixed> $assetIds @param array<string, mixed> $ctx @return list<array<string, mixed>> */
@@ -713,13 +715,19 @@ final class FileService
     public function list(array $query, array $ctx): array
     {
         $parsed = ListQuery::parse($query);
+        if (!empty($parsed['favorited']) && $this->config['metadata']['mode'] !== 'stored') {
+            throw \Filevora\fail('FEATURE_REQUIRES_STORED_MODE', [
+                'message' => 'Favorites need stored metadata. Set FILEVORA_DATABASE_URL.',
+            ]);
+        }
         $this->assertListMode($parsed);
         $rows = $this->matching($ctx, $parsed);
         $limit = $parsed['limit'];
         $page = array_slice($rows, 0, $limit);
+        $principalId = (string) ($ctx['principal']['id'] ?? '');
         $items = [];
         foreach ($page as $row) {
-            $items[] = $this->record($row, true);
+            $items[] = $this->record($row, true, $principalId);
         }
         $next = null;
         if (isset($rows[$limit])) {
@@ -792,7 +800,7 @@ final class FileService
                     continue;
                 }
                 $asset = $this->store()->getAsset((string) $row['asset_id']);
-                if ($asset === null || !$this->rowMatches($asset, $filters, $this->tenant($ctx))) {
+                if ($asset === null || !$this->rowMatches($asset, $filters, $this->tenant($ctx), (string) ($ctx['principal']['id'] ?? ''))) {
                     continue;
                 }
                 $candidate = array_values(unpack('g*', $blob) ?: []);
@@ -899,6 +907,7 @@ final class FileService
         if ($this->config['metadata']['mode'] === 'stored') {
             $this->store()->deleteEmbedding($fileId);
         }
+        $this->invalidateDeliveryCache((string) $row['tenant_id'], $fileId);
     }
 
     /** @param array<string, mixed> $options @param array<string, mixed> $ctx */
@@ -906,7 +915,9 @@ final class FileService
     {
         $record = $this->get($fileId, $ctx);
         $row = $this->requireAsset($fileId, $ctx);
-        if (($row['upload_state'] ?? '') !== 'verified' || empty($row['checksum'])) {
+        $textContent = $row['text_content'] ?? null;
+        $hasText = is_string($textContent) && $textContent !== '';
+        if (($row['upload_state'] ?? '') !== 'verified' || (empty($row['checksum']) && !$hasText)) {
             throw \Filevora\fail('NOT_FOUND');
         }
         $this->store()->updateAsset($fileId, ['last_accessed_at' => Support::nowIso()]);
@@ -915,11 +926,26 @@ final class FileService
             throw \Filevora\fail('INVALID_CONFIG', ['message' => 'Delivery TTL is outside the allowed range.']);
         }
         $base = rtrim((string) ($options['baseUrl'] ?? ($this->config['publicBaseUrl'] ?? 'http://localhost')), '/');
-        $versions = $this->versionTargets($row, $base, $ttl);
+        $proxy = ($options['proxy'] ?? false) === true;
+        $visibility = ($row['visibility'] ?? '') === 'public' ? 'public' : 'private';
+        $cacheKey = DeliveryCache::key(
+            (string) $row['tenant_id'],
+            $fileId,
+            (string) ($row['url_salt'] ?? ''),
+            $visibility . ':' . ($proxy ? 'proxy' : 'direct') . ':' . $ttl,
+        );
+        $cacheable = ($record['processingState'] ?? '') === 'ready';
+        if ($cacheable) {
+            $cached = DeliveryCache::read($this->config, $cacheKey);
+            if ($cached !== null) {
+                return $cached;
+            }
+        }
+        $versions = $this->versionTargets($row, $base, $ttl, $proxy);
         $original = $versions['_original'] ?? null;
         unset($versions['_original']);
 
-        return [
+        $result = [
             'id' => $fileId,
             'assetId' => $fileId,
             'status' => $record['processingState'],
@@ -928,17 +954,25 @@ final class FileService
             'versions' => $original ? ['_original' => $original] + $versions : $versions,
             'asset' => $record['asset'],
         ];
+        if ($cacheable) {
+            $cacheTtl = min($ttl, (int) ($this->config['delivery']['urlCacheTtlSeconds'] ?? 300));
+            DeliveryCache::write($this->config, $cacheKey, $result, $cacheTtl);
+        }
+
+        return $result;
     }
 
     /** @param array<string, mixed> $options @param array<string, mixed> $ctx @return array{url:string,expiresAt:string} */
     public function signUrl(string $assetId, array $options, array $ctx): array
     {
         $row = $this->requireAsset($assetId, $ctx);
-        $ttl = (int) ($options['expiresIn'] ?? $this->config['delivery']['urlTtlSeconds']);
+        $ttlSource = $options['expiresIn'] ?? null;
+        $ttl = is_numeric($ttlSource) ? (int) $ttlSource : (int) $this->config['delivery']['urlTtlSeconds'];
         if ($ttl < 30 || $ttl > 86400) {
             throw \Filevora\fail('INVALID_CONFIG', ['message' => 'Delivery TTL is outside the allowed range.']);
         }
-        $version = Tokens::versionTokenName((string) ($options['version'] ?? '_original'));
+        $requested = $options['version'] ?? null;
+        $version = Tokens::versionTokenName(is_string($requested) && $requested !== '' ? $requested : '_original');
         $claims = [
             'f' => $assetId,
             'n' => $version,
@@ -951,6 +985,9 @@ final class FileService
         if (!empty($options['ip'])) {
             $claims['ip'] = (string) $options['ip'];
         }
+        if (($options['disposition'] ?? null) === 'inline' || ($options['disposition'] ?? null) === 'attachment') {
+            $claims['disp'] = $options['disposition'];
+        }
         $secrets = Tokens::secrets($this->config);
         if ($secrets === []) {
             throw \Filevora\fail('DELIVERY_MALFORMED', ['message' => 'The delivery token is not a signed payload.']);
@@ -960,6 +997,190 @@ final class FileService
         $this->store()->updateAsset($assetId, ['last_accessed_at' => Support::nowIso()]);
 
         return ['url' => $base . '/content/' . rawurlencode($token), 'expiresAt' => gmdate('Y-m-d\TH:i:s.000\Z', $claims['exp'])];
+    }
+
+    /**
+     * Always an HMAC URL on this service, played inline. Never an S3 presign.
+     *
+     * @param array<string, mixed> $options
+     * @param array<string, mixed> $ctx
+     * @return array{url:string,expiresAt:string}
+     */
+    public function signProxyUrl(string $assetId, array $options, array $ctx): array
+    {
+        $options['disposition'] = 'inline';
+
+        return $this->signUrl($assetId, $options, $ctx);
+    }
+
+    /**
+     * Short-lived attachment URL. TTL is 30–600 seconds and defaults to 120.
+     *
+     * @param array<string, mixed> $options
+     * @param array<string, mixed> $ctx
+     * @return array{url:string,expiresAt:string}
+     */
+    public function mintDownloadTicket(string $assetId, array $options, array $ctx): array
+    {
+        $row = $this->requireAsset($assetId, $ctx);
+        $ttlSource = $options['expiresIn'] ?? null;
+        $ttl = is_numeric($ttlSource) ? (int) $ttlSource : 120;
+        if ($ttl < 30 || $ttl > 600) {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'Download tickets last between 30 and 600 seconds.']);
+        }
+
+        $signed = [
+            'expiresIn' => $ttl,
+            'download' => $options['filename'] ?? $row['original_name'],
+            'disposition' => 'attachment',
+        ];
+        if (!empty($options['version'])) {
+            $signed['version'] = $options['version'];
+        }
+        if (!empty($options['baseUrl'])) {
+            $signed['baseUrl'] = $options['baseUrl'];
+        }
+
+        return $this->signUrl($assetId, $signed, $ctx);
+    }
+
+    /**
+     * Merge or replace host attributes. Keys starting with filevora stay internal.
+     *
+     * @param array<string, mixed> $attrs
+     * @param array<string, mixed> $ctx
+     */
+    public function patchAttrs(string $assetId, array $attrs, array $ctx, string $mode = 'merge'): array
+    {
+        if ($mode !== 'merge' && $mode !== 'replace') {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'attrs mode must be merge or replace.']);
+        }
+        $row = $this->requireAsset($assetId, $ctx);
+        $current = json_decode((string) ($row['metadata_json'] ?? '{}'), true);
+        if (!is_array($current)) {
+            $current = [];
+        }
+        $internal = [];
+        $host = [];
+        foreach ($current as $key => $value) {
+            if (!is_string($key)) {
+                continue;
+            }
+            if (str_starts_with($key, 'filevora')) {
+                $internal[$key] = $value;
+            } elseif (is_string($value)) {
+                $host[$key] = $value;
+            }
+        }
+        $incoming = json_decode(Support::metadataObject($attrs), true);
+        if (!is_array($incoming)) {
+            $incoming = [];
+        }
+        $nextHost = $mode === 'replace' ? $incoming : array_merge($host, $incoming);
+        Support::metadataObject($nextHost);
+        $this->store()->updateAsset($assetId, [
+            'metadata_json' => Support::json($internal + $nextHost),
+            'updated_at' => Support::nowIso(),
+        ]);
+
+        return $this->get($assetId, $ctx);
+    }
+
+    /**
+     * @param list<array{tag:string,category?:string}> $tags
+     * @param array<string, mixed> $ctx
+     */
+    public function replaceTags(string $assetId, array $tags, array $ctx): array
+    {
+        $this->requireStored('Tags');
+        $this->requireAsset($assetId, $ctx);
+        $this->store()->replaceTags($assetId, $this->normaliseManualTags($tags), 'manual');
+
+        return $this->get($assetId, $ctx);
+    }
+
+    /**
+     * @param list<array{tag:string,category?:string}> $tags
+     * @param array<string, mixed> $ctx
+     */
+    public function addTags(string $assetId, array $tags, array $ctx): array
+    {
+        $this->requireStored('Tags');
+        $this->requireAsset($assetId, $ctx);
+        $this->store()->addManualTags($assetId, $this->normaliseManualTags($tags));
+
+        return $this->get($assetId, $ctx);
+    }
+
+    /**
+     * @param list<array{tag:string,category?:string}> $tags
+     * @param array<string, mixed> $ctx
+     */
+    public function removeTags(string $assetId, array $tags, array $ctx): array
+    {
+        $this->requireStored('Tags');
+        $this->requireAsset($assetId, $ctx);
+        $this->store()->removeManualTags($assetId, $this->normaliseManualTags($tags));
+
+        return $this->get($assetId, $ctx);
+    }
+
+    /** @param array<string, mixed> $ctx */
+    public function setFavorite(string $assetId, bool $favorite, array $ctx): array
+    {
+        $this->requireStored('Favorites');
+        $this->requireAsset($assetId, $ctx);
+        $this->store()->setFavorite($this->tenant($ctx), (string) $ctx['principal']['id'], $assetId, $favorite);
+
+        return $this->get($assetId, $ctx);
+    }
+
+    /** @param array<string, mixed> $ctx */
+    public function setLibraryHidden(string $assetId, bool $hidden, array $ctx): array
+    {
+        $this->requireAsset($assetId, $ctx);
+        $this->store()->updateAsset($assetId, [
+            'library_hidden' => $hidden ? 1 : 0,
+            'updated_at' => Support::nowIso(),
+        ]);
+
+        return $this->get($assetId, $ctx);
+    }
+
+    /**
+     * A text asset has no object bytes and no encode job.
+     *
+     * @param array<string, mixed> $input
+     * @param array<string, mixed> $ctx
+     */
+    public function createTextAsset(array $input, array $ctx): array
+    {
+        $text = $input['text'] ?? null;
+        if (!is_string($text) || $text === '') {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'text is required.']);
+        }
+        if (strlen($text) > 200000) {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'text is longer than 200000 characters.']);
+        }
+        $visibility = $this->visibility($input['visibility'] ?? null);
+        $now = Support::nowIso();
+        $fileId = Support::createId('file');
+        $filename = Support::sanitizeFilename((string) ($input['name'] ?? 'note.txt'));
+        $meta = json_decode($this->hostMetadataJson($input), true);
+        if (!is_array($meta)) {
+            $meta = [];
+        }
+        $meta['filevoraKind'] = 'text';
+        $file = $this->newAsset($fileId, $this->tenant($ctx), (string) $ctx['principal']['id'], $filename, 'text/plain', 0, $visibility, '', Support::json($meta), $now);
+        $file['detected_mime'] = 'text/plain';
+        $file['upload_state'] = 'verified';
+        $file['processing_state'] = 'ready';
+        $file['preset'] = null;
+        $file['checksum'] = Support::sha256($text);
+        $this->store()->insertAsset($file);
+        $this->store()->updateAsset($fileId, ['text_content' => $text]);
+
+        return $this->get($fileId, $ctx);
     }
 
     /** @param array{start?:int,end?:int}|null $range @return array<string, mixed> */
@@ -995,6 +1216,7 @@ final class FileService
             throw \Filevora\fail('FORBIDDEN', ['message' => 'Public files are disabled.']);
         }
         $this->store()->updateAsset($assetId, ['visibility' => $visibility, 'updated_at' => Support::nowIso()]);
+        $this->invalidateDeliveryCache($this->tenant($ctx), $assetId);
 
         return $this->get($assetId, $ctx);
     }
@@ -1002,8 +1224,9 @@ final class FileService
     /** @param array<string, mixed> $ctx @return array{assetId:string,revoked:true} */
     public function revokeUrls(string $assetId, array $ctx): array
     {
-        $this->requireAsset($assetId, $ctx);
+        $row = $this->requireAsset($assetId, $ctx);
         $this->store()->updateAsset($assetId, ['url_salt' => Support::base64Url(random_bytes(16)), 'updated_at' => Support::nowIso()]);
+        $this->invalidateDeliveryCache((string) $row['tenant_id'], $assetId);
 
         return ['assetId' => $assetId, 'revoked' => true];
     }
@@ -1771,14 +1994,22 @@ final class FileService
     }
 
     /** @param array<string, mixed> $row @param array<string, mixed> $filters */
-    private function rowMatches(array $row, array $filters, string $tenant): bool
+    private function rowMatches(array $row, array $filters, string $tenant, string $principalId = ''): bool
     {
         if (($row['tenant_id'] ?? '') !== $tenant || !empty($row['deleted_at']) || ($row['upload_state'] ?? '') !== 'verified') {
             return false;
         }
+        if (empty($filters['includeHidden']) && (int) ($row['library_hidden'] ?? 0) === 1) {
+            return false;
+        }
+        if (!empty($filters['favorited']) && !$this->store()->isFavorite($tenant, $principalId, (string) $row['id'])) {
+            return false;
+        }
         $mime = (string) ($row['detected_mime'] ?: $row['declared_mime']);
         if ($filters['type'] !== []) {
-            $kind = match (Mime::family($mime)) {
+            $text = $row['text_content'] ?? null;
+            $isText = is_string($text) && $text !== '';
+            $kind = $isText ? 'text' : match (Mime::family($mime)) {
                 'image' => 'image',
                 'video' => 'video',
                 'audio' => 'audio',
@@ -1945,7 +2176,7 @@ final class FileService
     {
         $rows = [];
         foreach ($this->store()->assetsForTenant($this->tenant($ctx)) as $row) {
-            if ($this->rowMatches($row, $filters, $this->tenant($ctx))) {
+            if ($this->rowMatches($row, $filters, $this->tenant($ctx), (string) ($ctx['principal']['id'] ?? ''))) {
                 $rows[] = $row;
             }
         }
@@ -1993,23 +2224,38 @@ final class FileService
     /** @param array<string, mixed> $filters */
     private function assertListMode(array $filters): void
     {
-        $needsStored = $filters['tags'] !== [] || $filters['tagsAll'] !== [] || $filters['tagCategory'] !== null || $filters['q'] !== null || $filters['descriptionStatus'] !== null || $filters['hasDescription'] !== null;
-        if (!$needsStored) {
+        $tagFilter = $filters['tags'] !== [] || $filters['tagsAll'] !== [] || $filters['tagCategory'] !== null;
+        $descriptionFilter = $filters['q'] !== null || $filters['descriptionStatus'] !== null || $filters['hasDescription'] !== null;
+        if ($tagFilter && $this->config['metadata']['mode'] !== 'stored') {
+            throw \Filevora\fail('DESCRIPTION_REQUIRES_DATABASE', [
+                'message' => 'Tag filters need a database. Set FILEVORA_DATABASE_URL.',
+            ]);
+        }
+        if (!$descriptionFilter) {
             return;
         }
-        if ($this->config['metadata']['mode'] !== 'stored' || $this->config['gemini']['apiKey'] === '') {
-            throw \Filevora\fail('LIST_QUERY_INVALID', ['message' => 'Description filters require stored mode and FILEVORA_GEMINI_API_KEY.']);
+        if ($this->config['metadata']['mode'] !== 'stored') {
+            throw \Filevora\fail('DESCRIPTION_REQUIRES_DATABASE', [
+                'message' => 'Description filters need a database. Set FILEVORA_DATABASE_URL.',
+            ]);
+        }
+        if ($this->config['gemini']['apiKey'] === '') {
+            throw \Filevora\fail('DESCRIPTION_NOT_CONFIGURED', [
+                'message' => 'Description filters need a Gemini API key. Set FILEVORA_GEMINI_API_KEY.',
+            ]);
         }
     }
 
     /** @param array<string, mixed> $row */
-    private function record(array $row, bool $detailed): array
+    private function record(array $row, bool $detailed, string $principalId = ''): array
     {
         $meta = json_decode((string) ($row['metadata_json'] ?? '{}'), true);
         if (!is_array($meta)) {
             $meta = [];
         }
         unset($meta['filevoraWebhookSecret']);
+        $tags = $this->store()->tags((string) $row['id']);
+        $text = $row['text_content'] ?? null;
         $variants = [];
         foreach ($this->store()->variants((string) $row['id']) as $variant) {
             if (($variant['status'] ?? '') !== 'ready') {
@@ -2050,6 +2296,10 @@ final class FileService
             'processingState' => $row['processing_state'],
             'preset' => $row['preset'],
             'metadata' => $meta,
+            'attrs' => Support::publicAttrs($meta),
+            'tags' => $tags,
+            'libraryHidden' => (int) ($row['library_hidden'] ?? 0) === 1,
+            'textContent' => is_string($text) ? $text : null,
             'pinned' => !empty($row['pinned']),
             'createdAt' => $row['created_at'],
             'updatedAt' => $row['updated_at'],
@@ -2065,8 +2315,11 @@ final class FileService
                 'error' => $row['description_error'] ?? null,
                 'describedAt' => $row['described_at'] ?? null,
                 'model' => $row['description_model'] ?? null,
-                'tags' => $this->store()->tags((string) $row['id']),
+                'tags' => $tags,
             ];
+        }
+        if ($this->config['metadata']['mode'] === 'stored' && $principalId !== '') {
+            $record['favorited'] = $this->store()->isFavorite((string) $row['tenant_id'], $principalId, (string) $row['id']);
         }
 
         return $record;
@@ -2107,9 +2360,12 @@ final class FileService
             $versions[$variant['name']] = $entry;
         }
 
+        $text = $row['text_content'] ?? null;
+        $kind = is_string($text) && $text !== '' ? 'text' : Mime::kind($mime);
+
         return [
             'assetId' => $row['id'],
-            'kind' => Mime::kind($mime),
+            'kind' => $kind,
             'processingStatus' => $status,
             'versions' => $versions,
             'createdAt' => $row['created_at'],
@@ -2118,7 +2374,7 @@ final class FileService
     }
 
     /** @param array<string, mixed> $row @return array<string, array<string, mixed>> */
-    private function versionTargets(array $row, string $base, int $ttl): array
+    private function versionTargets(array $row, string $base, int $ttl, bool $proxy = false): array
     {
         $targets = [];
         $public = ($row['visibility'] ?? '') === 'public';
@@ -2131,7 +2387,7 @@ final class FileService
                 'mimeType' => $mime,
                 'bytes' => (int) $row['bytes'],
             ];
-        } elseif ($this->config['storage']['driver'] === 's3' && !empty($row['original_object_key'])) {
+        } elseif (!$proxy && $this->config['storage']['driver'] === 's3' && !empty($row['original_object_key'])) {
             $signed = $this->s3()->signDownload((string) $row['original_object_key'], $ttl, Support::safeDownloadName((string) $row['original_name']), $mime);
             $targets['_original'] = [
                 'url' => $signed['url'],
@@ -2180,17 +2436,24 @@ final class FileService
         return $targets;
     }
 
-    /** @param array{f:string,n:string,exp:int,s:string,d?:string} $claims @param array{start?:int,end?:int}|null $range */
+    /** @param array{f:string,n:string,exp:int,s:string,d?:string,disp?:string} $claims @param array{start?:int,end?:int}|null $range */
     private function openClaims(array $claims, ?array $range, bool $skipSalt): array
     {
         $row = $this->store()->getAsset($claims['f']);
-        if ($row === null || !empty($row['deleted_at']) || empty($row['original_object_key'])) {
+        if ($row === null || !empty($row['deleted_at'])) {
             throw \Filevora\fail('DELIVERY_NOT_FOUND');
         }
         if (!$skipSalt && (string) ($row['url_salt'] ?? '') !== $claims['s']) {
             throw \Filevora\fail('DELIVERY_REVOKED');
         }
         $version = $claims['n'];
+        $text = $this->openTextContent($row, $claims, $range, $version);
+        if ($text !== null) {
+            return $text;
+        }
+        if (empty($row['original_object_key'])) {
+            throw \Filevora\fail('DELIVERY_NOT_FOUND');
+        }
         if ($version === 'original' || $version === '_original') {
             $key = (string) $row['original_object_key'];
             $mime = (string) ($row['detected_mime'] ?: $row['declared_mime']);
@@ -2219,7 +2482,7 @@ final class FileService
             if ($start < 0 || $start >= $total || $end < $start || $end >= $total) {
                 throw \Filevora\fail('INVALID_CONFIG', ['message' => 'The requested byte range is outside the object.']);
             }
-            return [
+            return $this->withDisposition([
                 'status' => 206,
                 'mimeType' => $mime,
                 'bytes' => $end - $start + 1,
@@ -2228,17 +2491,84 @@ final class FileService
                 'end' => $end,
                 'fileName' => $download,
                 'body' => $this->storage()->openRange($key, $start, $end - $start + 1),
-            ];
+            ], $claims);
         }
 
-        return [
+        return $this->withDisposition([
             'status' => 200,
             'mimeType' => $mime,
             'bytes' => $total,
             'total' => $total,
             'fileName' => $download,
             'body' => $this->storage()->openRead($key),
-        ];
+        ], $claims);
+    }
+
+    /**
+     * Text assets have no object. The original version is the stored text.
+     *
+     * @param array<string, mixed> $row
+     * @param array{f:string,n:string,exp:int,s:string,d?:string,disp?:string} $claims
+     * @param array{start?:int,end?:int}|null $range
+     * @return array<string, mixed>|null
+     */
+    private function openTextContent(array $row, array $claims, ?array $range, string $version): ?array
+    {
+        if ($version !== 'original' && $version !== '_original') {
+            return null;
+        }
+        $text = $row['text_content'] ?? null;
+        if (!is_string($text) || $text === '') {
+            return null;
+        }
+        $total = strlen($text);
+        $start = $range['start'] ?? null;
+        if ($start !== null) {
+            $end = $range['end'] ?? ($total - 1);
+            if ($start < 0 || $start >= $total || $end < $start || $end >= $total) {
+                throw \Filevora\fail('INVALID_CONFIG', ['message' => 'The requested byte range is outside the object.']);
+            }
+            $slice = substr($text, $start, $end - $start + 1);
+
+            return $this->withDisposition([
+                'status' => 206,
+                'mimeType' => 'text/plain; charset=utf-8',
+                'bytes' => strlen($slice),
+                'total' => $total,
+                'start' => $start,
+                'end' => $end,
+                'fileName' => $claims['d'] ?? Support::safeDownloadName((string) $row['original_name']),
+                'body' => $slice,
+            ], $claims);
+        }
+
+        return $this->withDisposition([
+            'status' => 200,
+            'mimeType' => 'text/plain; charset=utf-8',
+            'bytes' => $total,
+            'total' => $total,
+            'fileName' => $claims['d'] ?? Support::safeDownloadName((string) $row['original_name']),
+            'body' => $text,
+        ], $claims);
+    }
+
+    /**
+     * @param array<string, mixed> $opened
+     * @param array{disp?:string} $claims
+     * @return array<string, mixed>
+     */
+    private function withDisposition(array $opened, array $claims): array
+    {
+        if (($claims['disp'] ?? null) === 'inline' || ($claims['disp'] ?? null) === 'attachment') {
+            $opened['disposition'] = $claims['disp'];
+        }
+
+        return $opened;
+    }
+
+    public function invalidateDeliveryCache(string $tenantId, string $assetId): void
+    {
+        DeliveryCache::invalidate($this->config, $tenantId, $assetId);
     }
 
     /** @param array<string, mixed> $session */
@@ -2327,12 +2657,9 @@ final class FileService
     /** @param array<string, mixed> $input */
     private function metadataWithWebhook(array $input): string
     {
-        $meta = [];
-        if (isset($input['metadata'])) {
-            $decoded = json_decode(Support::metadataObject($input['metadata']), true);
-            if (is_array($decoded)) {
-                $meta = $decoded;
-            }
+        $meta = json_decode($this->hostMetadataJson($input), true);
+        if (!is_array($meta)) {
+            $meta = [];
         }
         if (isset($input['webhook']) && is_array($input['webhook'])) {
             $url = (string) ($input['webhook']['url'] ?? '');
@@ -2346,6 +2673,64 @@ final class FileService
         }
 
         return Support::json($meta);
+    }
+
+    /** Host attrs or metadata. Keys starting with filevora are rejected here and added by the caller. */
+    private function hostMetadataJson(array $input): string
+    {
+        if (array_key_exists('attrs', $input)) {
+            return Support::metadataObject($input['attrs']);
+        }
+        if (array_key_exists('metadata', $input)) {
+            return Support::metadataObject($input['metadata']);
+        }
+
+        return '{}';
+    }
+
+    private function requireStored(string $feature): void
+    {
+        if ($this->config['metadata']['mode'] === 'stored') {
+            return;
+        }
+        throw \Filevora\fail('FEATURE_REQUIRES_STORED_MODE', [
+            'message' => $feature . ' requires stored metadata mode.',
+        ]);
+    }
+
+    /**
+     * @param list<mixed> $tags
+     * @return list<array{tag:string,category:string}>
+     */
+    private function normaliseManualTags(array $tags): array
+    {
+        $allowed = ['subject', 'action', 'style', 'purpose', 'emotion', 'kind', 'language', 'custom'];
+        $seen = [];
+        $output = [];
+        foreach ($tags as $entry) {
+            if (!is_array($entry)) {
+                throw \Filevora\fail('INVALID_CONFIG', ['message' => 'A tag name is invalid.']);
+            }
+            $tag = strtolower(trim((string) ($entry['tag'] ?? '')));
+            $category = strtolower(trim((string) ($entry['category'] ?? 'custom')));
+            if ($tag === '' || strlen($tag) > 64 || !preg_match('/^[a-z0-9][a-z0-9_-]*$/', $tag)) {
+                throw \Filevora\fail('INVALID_CONFIG', ['message' => 'A tag name is invalid.']);
+            }
+            if (!in_array($category, $allowed, true)) {
+                throw \Filevora\fail('INVALID_CONFIG', ['message' => 'A tag category is invalid.']);
+            }
+            $key = $category . ':' . $tag;
+            if (isset($seen[$key])) {
+                continue;
+            }
+            $seen[$key] = true;
+            $output[] = ['tag' => $tag, 'category' => $category];
+        }
+        if (count($output) > 32) {
+            throw \Filevora\fail('INVALID_CONFIG', ['message' => 'An asset can have at most 32 tags.']);
+        }
+
+        return $output;
     }
 
     private function visibility(mixed $value): string

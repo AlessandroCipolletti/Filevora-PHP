@@ -11,7 +11,7 @@ final class Presets
 {
     /** @var list<string> */
     public const BUILT_IN_NAMES = [
-        'web-optimized', 'thumbnail', 'avatar', 'og-image', 'hero', 'social-square',
+        'media-library', 'web-optimized', 'thumbnail', 'avatar', 'og-image', 'hero', 'social-square',
         'video-480p', 'video-720p', 'video-1080p', 'video-preview', 'poster', 'thumbnails', 'sprites',
         'pdf-pages', 'pdf-text', 'pdf-cover',
         'audio-mp3', 'audio-aac', 'audio-loudnorm', 'audio-waveform', 'audio-describe',
@@ -20,7 +20,7 @@ final class Presets
 
     /** @var list<string> */
     public const LISTED_IN_ERROR = [
-        'web-optimized', 'thumbnail', 'avatar', 'og-image', 'hero', 'social-square',
+        'media-library', 'web-optimized', 'thumbnail', 'avatar', 'og-image', 'hero', 'social-square',
         'video-480p', 'video-720p', 'video-1080p', 'video-preview', 'poster', 'thumbnails', 'sprites',
     ];
 
@@ -60,7 +60,7 @@ final class Presets
         if ($def === []) {
             return false;
         }
-        if ($preset === 'web-optimized') {
+        if ($preset === 'web-optimized' || $preset === 'media-library') {
             return str_starts_with($mime, 'image/') || str_starts_with($mime, 'video/') || str_starts_with($mime, 'audio/');
         }
         $family = Mime::family($mime);
@@ -206,6 +206,7 @@ final class Presets
     public static function builtIn(): array
     {
         return [
+            'media-library' => ['families' => ['image', 'video', 'audio'], 'delivery' => 'legacy'],
             'web-optimized' => ['families' => ['image', 'video', 'audio'], 'delivery' => 'legacy'],
             'thumbnail' => self::image('thumbnail', [['op' => 'image.resize', 'fit' => 'contain', 'useThumbnailWidth' => true]]),
             'avatar' => self::image('avatar', [['op' => 'image.resize', 'width' => 512, 'height' => 512, 'fit' => 'cover']]),

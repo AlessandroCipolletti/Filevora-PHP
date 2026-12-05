@@ -20,6 +20,7 @@ final class Images
         int $quality = 80,
         bool $withoutEnlargement = true,
     ): array {
+        $bytes = self::heicBytesToPng($bytes);
         if (class_exists(\Imagick::class)) {
             return self::imagick($bytes, $ops, $thumbnailWidth, $maxPixels, $format, $quality, $withoutEnlargement);
         }
@@ -80,6 +81,73 @@ final class Images
         }
 
         return null;
+    }
+
+    /**
+     * HEIC/HEIF becomes a PNG file before the image ladder. Other files are unchanged.
+     *
+     * @return array{path:string,cleanup:callable():void}
+     */
+    public static function pngFromHeic(string $input): array
+    {
+        $bytes = @file_get_contents($input);
+        if (!is_string($bytes) || !self::looksLikeHeic($bytes)) {
+            return ['path' => $input, 'cleanup' => static function (): void {
+            }];
+        }
+        $png = self::heicBytesToPng($bytes);
+        $dir = sys_get_temp_dir() . '/filevora-heic-' . bin2hex(random_bytes(4));
+        if (!mkdir($dir, 0700, true) && !is_dir($dir)) {
+            throw \Filevora\fail('PROCESSOR_UNAVAILABLE', ['message' => 'HEIC/HEIF conversion needs Imagick built with HEIF support.']);
+        }
+        $path = $dir . '/source.png';
+        file_put_contents($path, $png);
+
+        return [
+            'path' => $path,
+            'cleanup' => static function () use ($path, $dir): void {
+                @unlink($path);
+                @rmdir($dir);
+            },
+        ];
+    }
+
+    public static function looksLikeHeic(string $bytes): bool
+    {
+        if (strlen($bytes) < 12 || substr($bytes, 4, 4) !== 'ftyp') {
+            return false;
+        }
+        $brand = substr($bytes, 8, 4);
+
+        return in_array($brand, ['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1', 'heim', 'heis'], true);
+    }
+
+    private static function heicBytesToPng(string $bytes): string
+    {
+        if (!self::looksLikeHeic($bytes)) {
+            return $bytes;
+        }
+        if (!class_exists(\Imagick::class)) {
+            throw \Filevora\fail('PROCESSOR_UNAVAILABLE', ['message' => 'HEIC/HEIF conversion needs Imagick built with HEIF support.']);
+        }
+        try {
+            $image = new \Imagick();
+            $image->readImageBlob($bytes);
+            $image->setImageFormat('png');
+            $png = $image->getImagesBlob();
+            $image->destroy();
+            if ($png === '') {
+                throw \Filevora\fail('PROCESSOR_UNAVAILABLE', ['message' => 'HEIC/HEIF conversion needs Imagick built with HEIF support.']);
+            }
+
+            return $png;
+        } catch (\Filevora\Errors\FileSdkError $error) {
+            throw $error;
+        } catch (\Throwable) {
+            throw \Filevora\fail('PROCESSOR_UNAVAILABLE', [
+                'message' => 'HEIC/HEIF conversion needs Imagick built with HEIF support.',
+            ]);
+        }
     }
 
     private static function orient(\GdImage $image, string $bytes): \GdImage
