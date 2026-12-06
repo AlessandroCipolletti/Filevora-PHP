@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.1 - 2026-12-06
+
 ### Changed
 
 - `createFiles` requires a host database (`FILEVORA_DATABASE_URL`, or `metadata.url` / `metadata.filename`), Redis (`REDIS_URL` or `FILES_REDIS_URL`), and S3 (`storage.driver` `s3` and a bucket). A missing piece throws `INVALID_CONFIG`.
