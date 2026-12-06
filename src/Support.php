@@ -7,7 +7,7 @@ namespace Filevora;
 /** Shared ids, time, encoding, and redaction. */
 final class Support
 {
-    public const VERSION = '0.4.0';
+    public const VERSION = '0.5.1';
     public const JOB_SCHEMA_VERSION = 1;
     public const METADATA_EXPORT_VERSION = 1;
 

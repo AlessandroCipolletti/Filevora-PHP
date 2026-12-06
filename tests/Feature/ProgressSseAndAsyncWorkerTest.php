@@ -21,7 +21,7 @@ use Psr\Http\Message\ServerRequestInterface;
 final class ProgressSseAndAsyncWorkerTest extends TestCase
 {
     #[Group('cap:sse-progress')]
-    #[Group('cap:worker-filesystem-queue')]
+    #[Group('cap:worker-redis')]
     public function testAutoSpawnedBackgroundWorkerUpdatesApiProcessOverSse(): void
     {
         $options = $this->testOptions(['processing' => ['mode' => 'worker', 'spawn' => 'on-demand']]);
@@ -51,8 +51,7 @@ final class ProgressSseAndAsyncWorkerTest extends TestCase
             $this->assertArrayHasKey('thumbnail', $last['versions'] ?? []);
             $this->assertArrayHasKey('_original', $last['versions'] ?? []);
 
-            // The API process sees the worker's writes: LiteStore reloads via .filevora/generation,
-            // and the stored profile reads the same PostgreSQL schema.
+            // The API process sees the worker's writes in the same database.
             $reloaded = $apiFiles->get($uploaded['id'], $this->ctx);
             $this->assertSame('ready', $reloaded['processingState']);
             $this->assertContains('thumbnail', array_column($reloaded['variants'], 'name'));

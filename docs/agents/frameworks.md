@@ -32,6 +32,6 @@ Map one controller to `/api/files/{path}` with `requirements: ['path' => '.*']`.
 
 ## Workers
 
-Run `php bin/filevora worker` as its own process. Laravel queues and Symfony Messenger are not the Filevora queue. One worker is enough for the filesystem queue. Several workers are safe only with `REDIS_URL` set.
+Run `php bin/filevora worker` as its own process. Laravel queues and Symfony Messenger are not the Filevora queue. Several workers can share one `REDIS_URL`.
 
 For a single drain in a cron or deploy hook, use `php bin/filevora worker --once`.

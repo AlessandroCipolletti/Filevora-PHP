@@ -1,6 +1,6 @@
 # Descriptions
 
-Descriptions and embeddings require stored mode and `FILEVORA_GEMINI_API_KEY`. Lite mode throws `DESCRIPTION_REQUIRES_DATABASE` at config time if `describeAssets` is true or a key is set, and again if `describeAsset` or `semanticSearch` is called.
+Descriptions and embeddings are rows in the host database. They run only when `FILEVORA_GEMINI_API_KEY` is set. `describeAssets` without a key throws `DESCRIPTION_NOT_CONFIGURED`.
 
 `FILEVORA_DESCRIBE_ASSETS=true` asks the worker to describe after processing. Per upload, `describe: true` on the session marks the asset pending. Both still need the key.
 
@@ -15,7 +15,7 @@ A description runs on its own once a request exists for the asset (`describe_req
 
 The trigger is idempotent. It does nothing when no description was requested, when the status is already `done`, or (worker mode) when a `describe_{fileId}` job is queued or has been running for less than 15 minutes. A failure to queue it never fails the caller.
 
-`describe: true` is honoured by `transform` (an in-place transform and a preset transform mark the asset pending, a `replace: false` copy follows `describe` and the global flag), `mergePdfs` and `splitPdf` (both also follow the global flag). Asking for a description without a Gemini key or in lite mode throws `DESCRIPTION_NOT_CONFIGURED` or `DESCRIPTION_REQUIRES_DATABASE` before anything is created.
+`describe: true` is honoured by `transform` (an in-place transform and a preset transform mark the asset pending, a `replace: false` copy follows `describe` and the global flag), `mergePdfs` and `splitPdf` (both also follow the global flag). Asking for a description without a Gemini key throws `DESCRIPTION_NOT_CONFIGURED` before anything is created.
 
 ## Failure and retry
 
@@ -41,6 +41,6 @@ Default model is `gemini-3.5-flash-lite`. Default embedding model is `gemini-emb
 
 A failed describe job calls `markDescriptionFailed` and does not mark the asset's `processing_state` as failed. Embedding HTTP 429 and 5xx surface as `EMBEDDING_UNAVAILABLE` (retryable). A 400–403 from Gemini is not retryable.
 
-Tags written by a description are rows in `filevora_asset_tags` in stored mode. Lite tag storage is memory-only and is not a supported description path.
+Tags written by a description are rows in `filevora_asset_tags`.
 
 This package does not call Google AI Studio for you. The host supplies the key.

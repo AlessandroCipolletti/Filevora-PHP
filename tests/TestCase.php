@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Filevora\Tests;
 
+use Filevora\Config\Config;
+
 use function Filevora\createFiles;
 
 use Filevora\Errors\FileSdkError;
@@ -12,14 +14,12 @@ use Filevora\Tests\Support\TestStack;
 use PHPUnit\Framework\TestCase as PhpUnitTestCase;
 
 /**
- * Base class for all Filevora tests. Build instances with newFiles() or testOptions(), which
- * apply the active profile from tests/Support/TestStack.php:
+ * Base class for all Filevora tests. Build instances with newFiles() or testOptions().
  *
- * - default: lite metadata and the filesystem queue (needs only PHP);
- * - FILEVORA_TEST_PROFILE=full: stored metadata on PostgreSQL and the Redis queue
- *   (`docker compose run --rm tests`).
- *
- * Objects always live in a temporary filesystem root, and env = test allows processing.mode = sync.
+ * Every instance gets stored metadata (SQLite in the default profile, a fresh
+ * PostgreSQL schema when FILEVORA_TEST_PROFILE=full), the shared Redis queue,
+ * and the shared S3 emulator. storage.root is a temporary directory for the
+ * worker lease. env is test, processing.mode is sync, and spawn is never.
  *
  * A test that asserts a `tested` capability in docs/agents/capabilities.json carries a
  * `#[Group('cap:<name>')]` attribute. CapabilityManifestTest checks that every tested
@@ -37,39 +37,74 @@ abstract class TestCase extends PhpUnitTestCase
     {
         parent::setUp();
         TestStack::resetRedis();
+        \Filevora\Testing\LocalStack::resetObjects();
     }
 
     /**
-     * Options for a new test instance: temporary filesystem objects, sync processing, the test
-     * signing secret, and the metadata and queue of the active profile. $overrides win.
-     * Pass $useStack = false to force lite metadata and the filesystem queue.
+     * Options for a new test instance. $overrides win.
      *
      * @param array<string, mixed> $overrides
      * @return array<string, mixed>
      */
-    protected function testOptions(array $overrides = [], bool $useStack = true): array
+    protected function testOptions(array $overrides = []): array
     {
         $root = $this->tempDir('filevora-test');
         $base = [
             'env' => 'test',
-            'storage' => ['driver' => 'filesystem', 'root' => $root . '/objects'],
+            'storage' => TestStack::storage($root . '/objects'),
+            'metadata' => TestStack::metadata($root),
+            'queue' => TestStack::queue(),
             'processing' => ['mode' => 'sync', 'spawn' => 'never'],
             'signingSecret' => 'filevora-test-signing-secret',
         ];
-        if ($useStack) {
-            $stack = array_filter(['metadata' => TestStack::metadata(), 'queue' => TestStack::queue()]);
-            $base = array_replace_recursive($base, $stack);
-        }
 
         return array_replace_recursive($base, $overrides);
     }
 
     /**
+     * Minimum options that pass configuration checks without opening storage.
+     * The Redis URL is a placeholder string. It is not required to answer.
+     *
+     * @return array<string, mixed>
+     */
+    protected function configSkeleton(): array
+    {
+        $dir = $this->tempDir('filevora-cfg');
+
+        return [
+            'env' => 'test',
+            'storage' => [
+                'driver' => 's3',
+                'root' => $dir,
+                's3' => [
+                    'bucket' => 'filevora-test',
+                    'region' => 'us-east-1',
+                    'accessKeyId' => 'test',
+                    'secretAccessKey' => 'test-secret-value',
+                    'forcePathStyle' => true,
+                ],
+            ],
+            'metadata' => ['url' => 'sqlite://' . $dir . '/meta.sqlite'],
+            'queue' => ['redisUrl' => 'redis://127.0.0.1:6379'],
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     * @param array<string, string> $env
+     * @return array<string, mixed>
+     */
+    protected function resolvedConfig(array $options = [], array $env = []): array
+    {
+        return Config::resolve(array_replace_recursive($this->configSkeleton(), $options), $env);
+    }
+
+    /**
      * @param array<string, mixed> $overrides
      */
-    protected function newFiles(array $overrides = [], bool $useStack = true): FileService
+    protected function newFiles(array $overrides = []): FileService
     {
-        return createFiles($this->testOptions($overrides, $useStack), ['FILES_ENV' => 'test']);
+        return createFiles($this->testOptions($overrides), ['FILES_ENV' => 'test']);
     }
 
     /**

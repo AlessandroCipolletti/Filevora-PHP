@@ -13,8 +13,10 @@ use Filevora\Support;
  * Processing queue and cross-process worker telemetry (live FFmpeg/download
  * progress and active runner PIDs).
  *
- * Redis is used when REDIS_URL is set; otherwise JSON files under the
- * filesystem storage root are used. BullMQ's internal Redis layout is not reused.
+ * Jobs are a Redis list `filevora:queue:wait` with documents at
+ * `filevora:job:{id}`. Progress is `filevora:progress:{fileId}` and runner
+ * PIDs are `filevora:runner:{jobId}`. The driver string in config is `bullmq`.
+ * This client does not use a BullMQ key layout.
  */
 final class Queue
 {
@@ -46,7 +48,25 @@ final class Queue
     /** Claims the next runnable job, or returns null when none is ready. */
     public function reserve(): ?Job
     {
-        return $this->redisUrl() !== '' ? $this->redisReserve() : $this->fileReserve();
+        $id = $this->redis(['RPOP', $this->redisList()]);
+        if (!is_string($id) || $id === '') {
+            return null;
+        }
+        $job = $this->get($id);
+        if ($job === null || ($job['state'] ?? '') === JobState::Cancelled->value) {
+            return null;
+        }
+        if (($job['runAfter'] ?? 0) > time()) {
+            $this->redis(['LPUSH', $this->redisList(), $id]);
+
+            return null;
+        }
+        $job['state'] = JobState::Processing->value;
+        $job['attempts'] = (int) ($job['attempts'] ?? 0) + 1;
+        $job['updatedAt'] = Support::nowIso();
+        $this->redis(['SET', $this->redisKey($id), Support::json($job)]);
+
+        return Job::fromRow($job);
     }
 
     public function ack(Job $job, mixed $result = null): void
@@ -83,20 +103,11 @@ final class Queue
     /** @return array<string, mixed>|null */
     public function get(string $id): ?array
     {
-        if ($this->redisUrl() !== '') {
-            $raw = $this->redis(['GET', $this->redisKey($id)]);
-            if (!is_string($raw) || $raw === '') {
-                return null;
-            }
-            $job = json_decode($raw, true);
-
-            return is_array($job) ? $job : null;
-        }
-        $path = $this->dir() . '/' . $this->safe($id) . '.json';
-        if (!is_file($path)) {
+        $raw = $this->redis(['GET', $this->redisKey($id)]);
+        if (!is_string($raw) || $raw === '') {
             return null;
         }
-        $job = json_decode((string) file_get_contents($path), true);
+        $job = json_decode($raw, true);
 
         return is_array($job) ? $job : null;
     }
@@ -130,44 +141,22 @@ final class Queue
         $bounded = $ratio === null ? null : min(1.0, max(0.0, $ratio));
         $nowMs = (int) round(microtime(true) * 1000);
         $etaMs = $bounded !== null ? Estimate::remainingMs($startedAtMs, $bounded, $nowMs) : null;
-        if ($this->redisUrl() !== '') {
-            $key = 'filevora:progress:' . $fileId;
-            $this->redis([
-                'HSET',
-                $key,
-                'ratio',
-                $bounded === null ? '' : (string) $bounded,
-                'etaMs',
-                $etaMs === null ? '' : (string) $etaMs,
-                'phase',
-                $phase,
-                'received',
-                $received === null ? '' : (string) $received,
-                'total',
-                $total === null ? '' : (string) $total,
-            ]);
-            $this->redis(['EXPIRE', $key, '3600']);
-
-            return;
-        }
-        $dir = $this->progressDir();
-        if (!is_dir($dir)) {
-            @mkdir($dir, 0700, true);
-        }
-        $target = $dir . '/' . $this->safe($fileId) . '.json';
-        $tmp = $target . '.' . bin2hex(random_bytes(4)) . '.tmp';
-        $payload = Support::json([
-            'ratio' => $bounded,
-            'etaMs' => $etaMs,
-            'phase' => $phase,
-            'received' => $received,
-            'total' => $total,
+        $key = 'filevora:progress:' . $fileId;
+        $this->redis([
+            'HSET',
+            $key,
+            'ratio',
+            $bounded === null ? '' : (string) $bounded,
+            'etaMs',
+            $etaMs === null ? '' : (string) $etaMs,
+            'phase',
+            $phase,
+            'received',
+            $received === null ? '' : (string) $received,
+            'total',
+            $total === null ? '' : (string) $total,
         ]);
-        if (@file_put_contents($tmp, $payload) !== false) {
-            @rename($tmp, $target);
-        } else {
-            @unlink($tmp);
-        }
+        $this->redis(['EXPIRE', $key, '3600']);
     }
 
     /**
@@ -179,44 +168,26 @@ final class Queue
         if ($fileId === '') {
             return $empty;
         }
-        if ($this->redisUrl() !== '') {
-            try {
-                $raw = $this->redis(['HGETALL', 'filevora:progress:' . $fileId]);
-            } catch (\Throwable) {
-                return $empty;
-            }
-            if (!is_array($raw) || $raw === []) {
-                return $empty;
-            }
-            $map = [];
-            $count = count($raw);
-            for ($i = 0; $i + 1 < $count; $i += 2) {
-                $map[(string) $raw[$i]] = (string) $raw[$i + 1];
-            }
-
-            return [
-                'ratio' => isset($map['ratio']) && $map['ratio'] !== '' && is_numeric($map['ratio']) ? (float) $map['ratio'] : null,
-                'etaMs' => isset($map['etaMs']) && $map['etaMs'] !== '' && is_numeric($map['etaMs']) ? (int) $map['etaMs'] : null,
-                'phase' => isset($map['phase']) && $map['phase'] !== '' ? $map['phase'] : null,
-                'received' => isset($map['received']) && $map['received'] !== '' && is_numeric($map['received']) ? (int) $map['received'] : null,
-                'total' => isset($map['total']) && $map['total'] !== '' && is_numeric($map['total']) ? (int) $map['total'] : null,
-            ];
-        }
-        $path = $this->progressDir() . '/' . $this->safe($fileId) . '.json';
-        if (!is_file($path)) {
+        try {
+            $raw = $this->redis(['HGETALL', 'filevora:progress:' . $fileId]);
+        } catch (\Throwable) {
             return $empty;
         }
-        $decoded = json_decode((string) @file_get_contents($path), true);
-        if (!is_array($decoded)) {
+        if (!is_array($raw) || $raw === []) {
             return $empty;
+        }
+        $map = [];
+        $count = count($raw);
+        for ($i = 0; $i + 1 < $count; $i += 2) {
+            $map[(string) $raw[$i]] = (string) $raw[$i + 1];
         }
 
         return [
-            'ratio' => isset($decoded['ratio']) && is_numeric($decoded['ratio']) ? (float) $decoded['ratio'] : null,
-            'etaMs' => isset($decoded['etaMs']) && is_numeric($decoded['etaMs']) ? (int) $decoded['etaMs'] : null,
-            'phase' => isset($decoded['phase']) && is_string($decoded['phase']) ? $decoded['phase'] : null,
-            'received' => isset($decoded['received']) && is_numeric($decoded['received']) ? (int) $decoded['received'] : null,
-            'total' => isset($decoded['total']) && is_numeric($decoded['total']) ? (int) $decoded['total'] : null,
+            'ratio' => isset($map['ratio']) && $map['ratio'] !== '' && is_numeric($map['ratio']) ? (float) $map['ratio'] : null,
+            'etaMs' => isset($map['etaMs']) && $map['etaMs'] !== '' && is_numeric($map['etaMs']) ? (int) $map['etaMs'] : null,
+            'phase' => isset($map['phase']) && $map['phase'] !== '' ? $map['phase'] : null,
+            'received' => isset($map['received']) && $map['received'] !== '' && is_numeric($map['received']) ? (int) $map['received'] : null,
+            'total' => isset($map['total']) && $map['total'] !== '' && is_numeric($map['total']) ? (int) $map['total'] : null,
         ];
     }
 
@@ -225,16 +196,11 @@ final class Queue
         if ($fileId === '') {
             return;
         }
-        if ($this->redisUrl() !== '') {
-            try {
-                $this->redis(['DEL', 'filevora:progress:' . $fileId]);
-            } catch (\Throwable) {
-                // Best-effort cleanup.
-            }
-
-            return;
+        try {
+            $this->redis(['DEL', 'filevora:progress:' . $fileId]);
+        } catch (\Throwable) {
+            // Best-effort cleanup.
         }
-        @unlink($this->progressDir() . '/' . $this->safe($fileId) . '.json');
     }
 
     /** Tracks the active FFmpeg child PID for a job so cancelJob can stop it. */
@@ -243,31 +209,16 @@ final class Queue
         if ($jobId === '') {
             return;
         }
-        if ($this->redisUrl() !== '') {
-            try {
-                $key = 'filevora:runner:' . $jobId;
-                if ($pid === null || $pid <= 0) {
-                    $this->redis(['DEL', $key]);
-                } else {
-                    $this->redis(['SET', $key, (string) $pid, 'EX', '3600']);
-                }
-            } catch (\Throwable) {
-                // Worker telemetry is best-effort.
+        try {
+            $key = 'filevora:runner:' . $jobId;
+            if ($pid === null || $pid <= 0) {
+                $this->redis(['DEL', $key]);
+            } else {
+                $this->redis(['SET', $key, (string) $pid, 'EX', '3600']);
             }
-
-            return;
+        } catch (\Throwable) {
+            // Worker telemetry is best-effort.
         }
-        $dir = $this->runnerDir();
-        $path = $dir . '/' . $this->safe($jobId) . '.pid';
-        if ($pid === null || $pid <= 0) {
-            @unlink($path);
-
-            return;
-        }
-        if (!is_dir($dir)) {
-            @mkdir($dir, 0700, true);
-        }
-        @file_put_contents($path, (string) $pid);
     }
 
     public function readRunnerPid(string $jobId): ?int
@@ -275,112 +226,35 @@ final class Queue
         if ($jobId === '') {
             return null;
         }
-        if ($this->redisUrl() !== '') {
-            try {
-                $raw = $this->redis(['GET', 'filevora:runner:' . $jobId]);
-            } catch (\Throwable) {
-                return null;
-            }
-            $pid = is_string($raw) && ctype_digit($raw) ? (int) $raw : 0;
-
-            return $pid > 0 ? $pid : null;
-        }
-        $path = $this->runnerDir() . '/' . $this->safe($jobId) . '.pid';
-        if (!is_file($path)) {
+        try {
+            $raw = $this->redis(['GET', 'filevora:runner:' . $jobId]);
+        } catch (\Throwable) {
             return null;
         }
-        $raw = trim((string) @file_get_contents($path));
+        $pid = is_string($raw) && ctype_digit($raw) ? (int) $raw : 0;
 
-        return $raw !== '' && ctype_digit($raw) && (int) $raw > 0 ? (int) $raw : null;
+        return $pid > 0 ? $pid : null;
     }
 
     /** @param array<string, mixed> $job */
     private function save(array $job): void
     {
-        if ($this->redisUrl() !== '') {
-            $this->redis(['SET', $this->redisKey((string) $job['id']), Support::json($job)]);
-            if (($job['state'] ?? '') === JobState::Queued->value) {
-                $this->redis(['LPUSH', $this->redisList(), (string) $job['id']]);
-            }
-
-            return;
+        $this->redis(['SET', $this->redisKey((string) $job['id']), Support::json($job)]);
+        if (($job['state'] ?? '') === JobState::Queued->value) {
+            $this->redis(['LPUSH', $this->redisList(), (string) $job['id']]);
         }
-        $dir = $this->dir();
-        if (!is_dir($dir)) {
-            mkdir($dir, 0700, true);
-        }
-        file_put_contents($dir . '/' . $this->safe((string) $job['id']) . '.json', Support::json($job));
-    }
-
-    /**
-     * Each candidate file is locked while it is read and rewritten, so two
-     * filesystem workers cannot claim the same job.
-     */
-    private function fileReserve(): ?Job
-    {
-        $dir = $this->dir();
-        if (!is_dir($dir)) {
-            return null;
-        }
-        foreach (glob($dir . '/*.json') ?: [] as $path) {
-            $fh = @fopen($path, 'c+b');
-            if ($fh === false) {
-                continue;
-            }
-            if (!flock($fh, LOCK_EX)) {
-                fclose($fh);
-
-                continue;
-            }
-            $job = json_decode((string) stream_get_contents($fh), true);
-            if (!is_array($job) || ($job['state'] ?? '') !== JobState::Queued->value || ($job['runAfter'] ?? 0) > time()) {
-                flock($fh, LOCK_UN);
-                fclose($fh);
-
-                continue;
-            }
-            $job['state'] = JobState::Processing->value;
-            $job['attempts'] = (int) ($job['attempts'] ?? 0) + 1;
-            $job['updatedAt'] = Support::nowIso();
-            rewind($fh);
-            ftruncate($fh, 0);
-            fwrite($fh, Support::json($job));
-            fflush($fh);
-            flock($fh, LOCK_UN);
-            fclose($fh);
-
-            return Job::fromRow($job);
-        }
-
-        return null;
-    }
-
-    private function redisReserve(): ?Job
-    {
-        $id = $this->redis(['RPOP', $this->redisList()]);
-        if (!is_string($id) || $id === '') {
-            return null;
-        }
-        $job = $this->get($id);
-        if ($job === null || ($job['state'] ?? '') === JobState::Cancelled->value) {
-            return null;
-        }
-        if (($job['runAfter'] ?? 0) > time()) {
-            $this->redis(['LPUSH', $this->redisList(), $id]);
-
-            return null;
-        }
-        $job['state'] = JobState::Processing->value;
-        $job['attempts'] = (int) ($job['attempts'] ?? 0) + 1;
-        $job['updatedAt'] = Support::nowIso();
-        $this->redis(['SET', $this->redisKey($id), Support::json($job)]);
-
-        return Job::fromRow($job);
     }
 
     private function redisUrl(): string
     {
-        return (string) ($this->files->config['queue']['redisUrl'] ?? '');
+        $url = (string) ($this->files->config['queue']['redisUrl'] ?? '');
+        if ($url === '') {
+            throw \Filevora\fail('INVALID_CONFIG', [
+                'message' => 'REDIS_URL is required. Filevora runs processing jobs on Redis. Start php bin/filevora worker as a separate process.',
+            ]);
+        }
+
+        return $url;
     }
 
     private function redisList(): string
@@ -391,26 +265,6 @@ final class Queue
     private function redisKey(string $id): string
     {
         return 'filevora:job:' . $id;
-    }
-
-    private function dir(): string
-    {
-        return $this->files->storageRoot() . '/.filevora/jobs';
-    }
-
-    private function progressDir(): string
-    {
-        return $this->files->storageRoot() . '/.filevora/progress';
-    }
-
-    private function runnerDir(): string
-    {
-        return $this->files->storageRoot() . '/.filevora/runners';
-    }
-
-    private function safe(string $id): string
-    {
-        return preg_replace('/[^a-zA-Z0-9_-]/', '_', $id) ?? 'job';
     }
 
     /**

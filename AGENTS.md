@@ -30,9 +30,9 @@ php bin/filevora config validate --json
 php bin/filevora capabilities --json
 ```
 
-**Preferred way to run tests: Docker.** Nothing needs to be installed on the host except Docker. `composer docker:test` (or `docker compose run --rm --build tests`) builds a PHP image with ffmpeg, poppler, and qpdf and starts Postgres, Redis, and MySQL. In that stack (`FILEVORA_TEST_PROFILE=full`) every test runs in the most advanced configuration: stored metadata on PostgreSQL (one schema per test instance) and the Redis queue. `composer docker:check` runs `composer check` inside the stack. `composer docker:down` removes the containers and volumes. Docker commands need access to the Docker socket. A sandboxed agent shell may need to lift its sandbox for them.
+**Preferred way to run tests: Docker.** Nothing needs to be installed on the host except Docker. `composer docker:test` (or `docker compose run --rm --build tests`) builds a PHP image with ffmpeg, poppler, and qpdf and starts Postgres, Redis, and MySQL. In that stack (`FILEVORA_TEST_PROFILE=full`) every test runs with stored metadata on PostgreSQL (one schema per test instance), the Redis queue, and the S3 emulator. `composer docker:check` runs `composer check` inside the stack. `composer docker:down` removes the containers and volumes. Docker commands need access to the Docker socket. A sandboxed agent shell may need to lift its sandbox for them.
 
-`composer test` on the host (no Docker) is the lite fallback. It needs only PHP: temporary directory, lite metadata, filesystem queue, `processing.mode = sync` (plus separate-process worker tests for async queue and SSE). The PostgreSQL, MySQL, and Redis tests skip unless their `FILEVORA_TEST_*` variables are set. Media encoding tests cover both a portable `proc_open` stub and real `ffmpeg`/`ffprobe` presets when installed on `PATH`. Both profiles use no network and no cloud account. Run `composer check` in Docker before you say a change works.
+`composer test` on the host (no Docker) uses the same shape: a SQLite file per instance, Redis, and the S3 emulator. Redis comes from `redis-server` on `PATH`, or from `REDIS_URL` when that server answers `PING`. The suite fails with a clear message when Redis or the emulator cannot start. PostgreSQL and MySQL tests still skip unless `FILEVORA_TEST_POSTGRES_URL` or `FILEVORA_TEST_MYSQL_URL` is set. Media encoding tests cover both a portable `proc_open` stub and real `ffmpeg`/`ffprobe` presets when installed on `PATH`. There is no lite fallback. Run `composer check` in Docker before you say a change works.
 
 Do not start `php bin/filevora worker` unless the user asked for a long-running worker. It loops until the process is killed. `php bin/filevora worker --once` drains the queue and exits (`--max-jobs=N` and `--max-idle-ms=M` also bound execution).
 
@@ -46,7 +46,18 @@ use function Filevora\Http\createFilesHandler;
 use function Filevora\isFileSdkError;
 
 $files = createFiles([
-    'storage' => ['driver' => 'filesystem', 'root' => './.files/objects'],
+    'metadata' => ['url' => getenv('FILEVORA_DATABASE_URL') ?: 'sqlite://./.files/filevora.sqlite'],
+    'queue' => ['redisUrl' => getenv('REDIS_URL') ?: 'redis://127.0.0.1:6379'],
+    'storage' => [
+        'driver' => 's3',
+        'root' => './.files/objects',
+        's3' => [
+            'bucket' => getenv('FILES_S3_BUCKET') ?: 'filevora',
+            'region' => 'us-east-1',
+            'endpoint' => getenv('FILES_S3_ENDPOINT') ?: 'http://127.0.0.1:9000',
+            'forcePathStyle' => true,
+        ],
+    ],
 ]);
 
 $ctx = ['principal' => ['id' => 'user-1', 'tenantId' => 'acme']];
@@ -73,12 +84,12 @@ Storage methods that return bytes return PSR-7 streams: `openRead($key)` and `op
 | [src/Http/CurlClient.php](src/Http/CurlClient.php) | Default PSR-18 client (cURL) |
 | [src/Http/Emitter.php](src/Http/Emitter.php) | Writes a PSR-7 response to PHP's output (flushes SSE frames immediately) |
 | [src/Progress/Estimate.php](src/Progress/Estimate.php) | Live ETA calculation (`remainingMs`) and detailed progress rules |
-| [src/Storage/](src/Storage) | `Storage` interface, filesystem and S3 backends, `Streams::copy` |
+| [src/Storage/](src/Storage) | `Storage` interface, S3 backend, `Streams::copy` |
 | [src/Config/Config.php](src/Config/Config.php) | Option and environment resolution |
 | [src/Errors/Catalog.php](src/Errors/Catalog.php) | Error catalog |
 | [src/Presets/Presets.php](src/Presets/Presets.php) | Built-in preset names and operations |
 | [src/Worker/Pipeline.php](src/Worker/Pipeline.php) | What a job actually does |
-| [src/Worker/Queue.php](src/Worker/Queue.php) | Redis list (RESP over a socket, AUTH and SELECT) or filesystem queue |
+| [src/Worker/Queue.php](src/Worker/Queue.php) | Redis list (RESP over a socket, AUTH and SELECT) |
 | [src/Worker/Worker.php](src/Worker/Worker.php) | Worker loop: `run(maxJobs, once, idleMs)` |
 | [src/Model/](src/Model) | Typed value objects and enums: `Principal`, `Job`, `Visibility`, `UploadState`, `ProcessingState`, `JobState` |
 | [src/Cli/Application.php](src/Cli/Application.php) | `bin/filevora` commands |
@@ -101,7 +112,7 @@ Composer autoload is PSR-4 `Filevora\` → `src/` plus the file [src/functions.p
 - Do not describe a `partial` or `unsupported` capability as done. Say what the code does today and name the file.
 - Preset and transform operations come from the preset catalog or a fixed `op` string. Do not accept a raw ffmpeg argument string.
 - `processing.mode = sync` is rejected unless `env` is `test`. Production uploads need `php bin/filevora worker`.
-- Queue driver in the resolved config is the string `bullmq`. The worker uses Filevora Redis keys or the filesystem queue, not BullMQ's layout. See [docs/agents/gaps.md](docs/agents/gaps.md).
+- Queue driver in the resolved config is the string `bullmq`. The worker uses Filevora Redis list keys, not a BullMQ key layout. See [docs/agents/gaps.md](docs/agents/gaps.md).
 
 ## Changing this repository
 

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed
+
+- `createFiles` requires a host database (`FILEVORA_DATABASE_URL`, or `metadata.url` / `metadata.filename`), Redis (`REDIS_URL` or `FILES_REDIS_URL`), and S3 (`storage.driver` `s3` and a bucket). A missing piece throws `INVALID_CONFIG`.
+- Metadata is always stored. SQLite (`sqlite://` or a file path), PostgreSQL, and MySQL remain valid drivers. `FILEVORA_METADATA_MODE` is not read. Production SQLite still needs `singleHostAcknowledged`.
+- Object bytes are stored only in S3. The filesystem object store is removed. `storage.root` remains a local directory for the worker lease and temporary files.
+- Processing jobs always use the Redis list (`filevora:queue:wait`, `filevora:job:{id}`). The resolved queue driver string stays `bullmq`. The worker does not use a BullMQ key layout. `processing.mode=sync` remains available only when `env` is `test`.
+- Gemini descriptions stay optional and run only when `FILEVORA_GEMINI_API_KEY` is set.
+- Favorites, tags, list filters, embeddings, and retention cleanup always use the host database. Doctor's descriptions check looks only at the Gemini key. Ready delivery URL maps are cached in Redis under `filevora:delivery:` unless `FILEVORA_DELIVERY_URL_CACHE_ENABLED=false`.
+- Error text for `FEATURE_REQUIRES_STORED_MODE`, `DESCRIPTION_REQUIRES_DATABASE`, `FEATURE_NOT_AVAILABLE`, `ASSET_NOT_FOUND`, and `UNSAFE_PRODUCTION_CONFIG` matches the stored-only contract.
+
 ## 0.4.0 - 2026-12-05
 
 ### Added

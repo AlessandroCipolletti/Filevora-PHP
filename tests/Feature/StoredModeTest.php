@@ -20,12 +20,9 @@ final class StoredModeTest extends TestCase
     public function testSqliteStoredModeMigratesUploadsAndListsIds(): void
     {
         $dir = $this->tempDir();
-        $stored = createFiles([
-            'env' => 'test',
-            'metadata' => ['mode' => 'stored', 'url' => 'sqlite://' . $dir . '/meta.sqlite'],
-            'storage' => ['driver' => 'filesystem', 'root' => $dir . '/objects'],
-            'processing' => ['mode' => 'sync', 'spawn' => 'never'],
-        ], []);
+        $stored = createFiles($this->testOptions([
+            'metadata' => ['mode' => 'stored', 'url' => 'sqlite://' . $dir . '/meta.sqlite', 'schema' => 'filevora'],
+        ]), ['FILES_ENV' => 'test']);
 
         $migrated = $stored->migrate();
         $this->assertTrue($migrated['ok']);
@@ -38,7 +35,7 @@ final class StoredModeTest extends TestCase
     }
 
     #[Group('cap:doctor')]
-    public function testDoctorPassesWithFilesystemDefaults(): void
+    public function testDoctorPassesWithStoredDefaults(): void
     {
         $files = $this->newFiles();
 

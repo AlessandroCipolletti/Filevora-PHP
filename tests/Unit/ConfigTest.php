@@ -15,16 +15,39 @@ use PHPUnit\Framework\Attributes\Group;
 final class ConfigTest extends TestCase
 {
     #[Group('cap:config-defaults')]
-    #[Group('cap:lite-metadata')]
-    public function testDefaults(): void
+    public function testDefaultsRequireDatabaseRedisAndS3(): void
     {
-        $resolved = Config::resolve(['env' => 'test'], []);
+        $resolved = $this->resolvedConfig();
 
-        $this->assertSame('lite', $resolved['metadata']['mode']);
-        $this->assertSame('filesystem', $resolved['storage']['driver']);
+        $this->assertSame('stored', $resolved['metadata']['mode']);
+        $this->assertSame('sqlite', $resolved['metadata']['driver']);
+        $this->assertSame('s3', $resolved['storage']['driver']);
+        $this->assertSame('filevora-test', $resolved['storage']['s3']['bucket']);
+        $this->assertSame('bullmq', $resolved['queue']['driver']);
+        $this->assertSame('redis://127.0.0.1:6379', $resolved['queue']['redisUrl']);
         $this->assertSame('web-optimized', $resolved['defaults']['preset']);
         $this->assertSame(480, $resolved['defaults']['thumbnailWidth']);
         $this->assertSame(8388608, $resolved['upload']['chunkBytes']);
+    }
+
+    #[Group('cap:config-defaults')]
+    public function testMissingDatabaseRedisOrBucketThrows(): void
+    {
+        $database = $this->configSkeleton();
+        unset($database['metadata']);
+        $this->assertFileSdkCode('INVALID_CONFIG', fn () => Config::resolve($database, []));
+
+        $redis = $this->configSkeleton();
+        unset($redis['queue']);
+        $this->assertFileSdkCode('INVALID_CONFIG', fn () => Config::resolve($redis, []));
+
+        $bucket = $this->configSkeleton();
+        unset($bucket['storage']['s3']['bucket']);
+        $this->assertFileSdkCode('INVALID_CONFIG', fn () => Config::resolve($bucket, []));
+
+        $filesystem = $this->configSkeleton();
+        $filesystem['storage']['driver'] = 'filesystem';
+        $this->assertFileSdkCode('INVALID_CONFIG', fn () => Config::resolve($filesystem, []));
     }
 
     #[Group('cap:config-redaction')]
@@ -43,30 +66,28 @@ final class ConfigTest extends TestCase
     }
 
     #[Group('cap:config-defaults')]
-    public function testStoredModeNeedsADatabase(): void
-    {
-        $this->assertFileSdkCode('INVALID_CONFIG', static fn () => createFiles(['metadata' => ['mode' => 'stored']], []));
-    }
-
-    #[Group('cap:config-defaults')]
     public function testThumbnailWidthOutsideAllowedSetIsRejected(): void
     {
-        $this->assertFileSdkCode('INVALID_CONFIG', static fn () => createFiles(['defaults' => ['thumbnailWidth' => 100]], []));
+        $this->assertFileSdkCode('INVALID_CONFIG', fn () => Config::resolve(array_replace_recursive($this->configSkeleton(), [
+            'defaults' => ['thumbnailWidth' => 100],
+        ]), []));
     }
 
     #[Group('cap:config-defaults')]
     public function testRuntimeFollowsTheHostAndFilesRuntimeWins(): void
     {
-        $lambda = Config::resolve(['env' => 'test', 'processing' => ['mode' => 'sync', 'spawn' => 'never']], [
+        $lambda = Config::resolve(array_replace_recursive($this->configSkeleton(), [
+            'processing' => ['mode' => 'sync', 'spawn' => 'never'],
+        ]), [
             'AWS_LAMBDA_FUNCTION_NAME' => 'fn',
         ]);
         $this->assertSame('serverless', $lambda['runtime']);
-        $forced = Config::resolve(['env' => 'test'], [
+        $forced = Config::resolve($this->configSkeleton(), [
             'AWS_LAMBDA_FUNCTION_NAME' => 'fn',
             'FILES_RUNTIME' => 'long-running',
         ]);
         $this->assertSame('long-running', $forced['runtime']);
-        $this->assertFileSdkCode('WORKER_UNSUPPORTED_RUNTIME', static fn () => Config::resolve(['env' => 'test'], [
+        $this->assertFileSdkCode('WORKER_UNSUPPORTED_RUNTIME', fn () => Config::resolve($this->configSkeleton(), [
             'AWS_LAMBDA_FUNCTION_NAME' => 'fn',
         ]));
     }

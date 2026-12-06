@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace Filevora\Tests\Feature;
 
-use Filevora\Config\Config;
-
 use function Filevora\createFiles;
 
 use Filevora\Errors\FileSdkError;
@@ -68,11 +66,6 @@ final class MediaLibraryParityTest extends TestCase
     #[Group('cap:manual-tags')]
     public function testManualTagsDoNotNeedGeminiAndSurviveAGeminiReplace(): void
     {
-        $lite = $this->newFiles([], false);
-        $liteUpload = uploadBytes($lite, 'dot.png', 'image/png', samplePng(), $this->ctx);
-        $this->assertFileSdkCode('FEATURE_REQUIRES_STORED_MODE', fn () => $lite->replaceTags($liteUpload['id'], [['tag' => 'hero']], $this->ctx));
-        $this->assertFileSdkCode('DESCRIPTION_REQUIRES_DATABASE', fn () => $lite->list(['tags' => 'hero'], $this->ctx));
-
         $files = $this->stored();
         $uploaded = uploadBytes($files, 'dot.png', 'image/png', samplePng(), $this->ctx);
         $tagged = $files->replaceTags($uploaded['id'], [
@@ -102,11 +95,6 @@ final class MediaLibraryParityTest extends TestCase
     #[Group('cap:library-hidden')]
     public function testFavoritesAndLibraryHideArePerPrincipalAndListAware(): void
     {
-        $lite = $this->newFiles([], false);
-        $liteUpload = uploadBytes($lite, 'dot.png', 'image/png', samplePng(), $this->ctx);
-        $this->assertFileSdkCode('FEATURE_REQUIRES_STORED_MODE', fn () => $lite->setFavorite($liteUpload['id'], true, $this->ctx));
-        $this->assertFileSdkCode('FEATURE_REQUIRES_STORED_MODE', fn () => $lite->list(['favorited' => true], $this->ctx));
-
         $files = $this->stored();
         $uploaded = uploadBytes($files, 'dot.png', 'image/png', samplePng(), $this->ctx);
         $saved = $files->setFavorite($uploaded['id'], true, $this->ctx);
@@ -250,14 +238,14 @@ final class MediaLibraryParityTest extends TestCase
         $this->assertSame('image/heic', Mime::sniff("\0\0\0\0ftypheic" . str_repeat("\0", 16)));
         $this->assertTrue(Mime::allowed('image/heic', Mime::DEFAULT_TYPES));
 
-        $disabled = Config::resolve(['env' => 'test'], ['FILEVORA_DELIVERY_URL_CACHE_ENABLED' => 'false']);
+        $disabled = $this->resolvedConfig([], ['FILEVORA_DELIVERY_URL_CACHE_ENABLED' => 'false']);
         $this->assertFalse($disabled['delivery']['urlCacheEnabled']);
         $this->assertNull(DeliveryCache::read($disabled, 'filevora:delivery:unused'));
-        $clamped = Config::resolve(['env' => 'test'], ['FILEVORA_DELIVERY_URL_CACHE_TTL_SECONDS' => '10']);
+        $clamped = $this->resolvedConfig([], ['FILEVORA_DELIVERY_URL_CACHE_TTL_SECONDS' => '10']);
         $this->assertSame(300, $clamped['delivery']['urlCacheTtlSeconds']);
-        $custom = Config::resolve(['env' => 'test'], ['FILEVORA_DELIVERY_URL_CACHE_TTL_SECONDS' => '120']);
+        $custom = $this->resolvedConfig([], ['FILEVORA_DELIVERY_URL_CACHE_TTL_SECONDS' => '120']);
         $this->assertSame(120, $custom['delivery']['urlCacheTtlSeconds']);
-        $open = Config::resolve(['env' => 'test'], []);
+        $open = $this->resolvedConfig();
         $this->assertTrue($open['delivery']['urlCacheEnabled']);
         $this->assertNull(DeliveryCache::read($open, 'filevora:delivery:unused'));
     }

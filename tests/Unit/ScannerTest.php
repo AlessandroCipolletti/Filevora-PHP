@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Filevora\Tests\Unit;
 
 use Filevora\Safety\Scanner;
-use Filevora\Storage\FilesystemStorage;
 use Filevora\Tests\TestCase;
 use PHPUnit\Framework\Attributes\Group;
 
@@ -14,8 +13,7 @@ final class ScannerTest extends TestCase
     #[Group('cap:clamav')]
     public function testInstreamCleanAndInfected(): void
     {
-        $root = $this->tempDir('filevora-clam');
-        $storage = new FilesystemStorage($root);
+        $storage = $this->newFiles()->storage();
         $storage->putObject('acme/file.bin', 'hello', 'application/octet-stream');
         $clean = $this->listen('stream: OK');
         $infected = $this->listen('stream: Eicar FOUND');
@@ -32,8 +30,7 @@ final class ScannerTest extends TestCase
     #[Group('cap:clamav')]
     public function testAnUnreachableScannerFailsTheScan(): void
     {
-        $root = $this->tempDir('filevora-clam-down');
-        $storage = new FilesystemStorage($root);
+        $storage = $this->newFiles()->storage();
         $storage->putObject('acme/file.bin', 'hello', 'application/octet-stream');
 
         $this->assertSame('MALWARE_SCAN_FAILED', Scanner::scan([

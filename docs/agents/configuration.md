@@ -12,9 +12,9 @@
 | --- | --- |
 | `env` | `development`, unless `FILES_ENV` or `NODE_ENV` is `production` or `test` |
 | `provider` | `embedded` |
-| `storage.driver` | `filesystem` |
-| `storage.root` | `./.files/objects` |
-| `metadata.mode` | `lite`, or `stored` when a database URL or SQLite filename is set |
+| `storage.driver` | `s3` (any other driver is `INVALID_CONFIG`) |
+| `storage.root` | `./.files/objects` (worker lease and temp files; object bytes are in S3) |
+| `metadata.mode` | `stored`. A database URL or SQLite filename is required |
 | `upload.chunkBytes` | `8388608` (min 65536) |
 | `defaults.maxFileBytes` | 100 MiB |
 | `defaults.preset` | `web-optimized` |
@@ -43,7 +43,7 @@ The resolver accepts both `FILES_*` and the `FILEVORA_*` names below. Common one
 
 - `FILES_ENV`, `FILES_PROVIDER`, `FILES_STORAGE_DRIVER`, `FILES_STORAGE_ROOT`
 - `FILES_S3_ENDPOINT`, `FILES_S3_REGION`, `FILES_S3_BUCKET`, `FILES_S3_ACCESS_KEY_ID`, `FILES_S3_SECRET_ACCESS_KEY`, `FILES_S3_SESSION_TOKEN`, `FILES_S3_FORCE_PATH_STYLE`
-- `FILEVORA_METADATA_MODE`, `FILEVORA_DATABASE_URL`, `FILES_POSTGRES_URL`, `FILES_SQLITE_PATH`, `FILES_POSTGRES_SCHEMA`, `FILEVORA_AUTO_MIGRATE`
+- `FILEVORA_DATABASE_URL`, `FILES_POSTGRES_URL`, `FILES_SQLITE_PATH`, `FILES_POSTGRES_SCHEMA`, `FILEVORA_AUTO_MIGRATE` (`FILEVORA_METADATA_MODE` is not read)
 - `REDIS_URL`, `FILES_REDIS_URL`
 - `FILEVORA_DELIVERY_URL_CACHE_ENABLED`, `FILEVORA_DELIVERY_URL_CACHE_TTL_SECONDS`
 - `FILES_PROCESSING_MODE`, `FILES_WORKER_AUTOSPAWN`, `FILES_FFMPEG_PATH`, `FILES_FFPROBE_PATH`
@@ -60,12 +60,11 @@ The resolver accepts both `FILES_*` and the `FILEVORA_*` names below. Common one
 ## Cross-checks
 
 - `processing.mode = sync` throws `INVALID_CONFIG` unless `env` is `test`.
-- Production filesystem storage, and stored SQLite, require `singleHostAcknowledged` or `FILES_SINGLE_HOST_ACK=true`. Production filesystem rejects an ephemeral temp root.
+- A missing database URL, Redis URL, or S3 bucket throws `INVALID_CONFIG`.
+- Production SQLite requires `singleHostAcknowledged` or `FILES_SINGLE_HOST_ACK=true`. Object storage is S3.
 - S3 in production requires chunk size `>= 5 MiB`.
-- S3 without a bucket throws `INVALID_CONFIG`.
 - Retention enabled with neither `maxAgeDays` nor `unusedAfterDays` throws `RETENTION_POLICY_UNSAFE`.
-- `describeAssets` or a Gemini key in lite mode throws `DESCRIPTION_REQUIRES_DATABASE`.
-- `describeAssets` in stored mode without an API key throws `DESCRIPTION_NOT_CONFIGURED`.
+- `describeAssets` without an API key throws `DESCRIPTION_NOT_CONFIGURED`. Gemini stays off until `FILEVORA_GEMINI_API_KEY` is set.
 - Public default visibility without `allowPublicFiles` throws `INVALID_CONFIG`.
 - `provider` `managed` or `hybrid`, managed storage, and cloud processing throw `FEATURE_NOT_AVAILABLE`.
 

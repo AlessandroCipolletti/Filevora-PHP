@@ -2,7 +2,7 @@
 
 `GET /files` and `$files->list($query, $ctx)` return `{items, nextCursor}`. Default `limit` is 20, maximum 100. Default sort is `created` descending, then `id`. Pass the same `sort`, `order`, and filters back with `cursor` set to the previous `nextCursor`.
 
-`GET /assets` and `listAssetIds` exist only in stored mode. Lite throws `FEATURE_REQUIRES_STORED_MODE`.
+`GET /assets` and `listAssetIds` read the host database.
 
 Only verified, non-deleted assets in the caller's tenant are returned.
 
@@ -11,8 +11,8 @@ Only verified, non-deleted assets in the caller's tenant are returned.
 | Query | Rule | Test |
 | --- | --- | --- |
 | `type` | `image`, `video`, `document`, `audio`, or `text`. Comma-separated or an array. `text` is an asset whose `text_content` is a non-empty string. Those assets are not also `document`. PDF, Office, CSV, and other non-media types are `document` | `UploadLifecycleTest`, `MediaLibraryParityTest` |
-| `favorited` | `true` keeps assets this principal starred. Stored mode only. Lite throws `FEATURE_REQUIRES_STORED_MODE` | `MediaLibraryParityTest` |
-| `includeHidden` | `true` includes assets with `library_hidden`. The default list omits them. Works in lite | `MediaLibraryParityTest` |
+| `favorited` | `true` keeps assets this principal starred | `MediaLibraryParityTest` |
+| `includeHidden` | `true` includes assets with `library_hidden`. The default list omits them | `MediaLibraryParityTest` |
 | `visibility` | `public` or `private` | not asserted |
 | `preset` | Exact preset name stored on the asset | not asserted |
 | `status` | Compared with `processing_state`. `completed` matches `ready` | not asserted |
@@ -29,9 +29,9 @@ Only verified, non-deleted assets in the caller's tenant are returned.
 
 Anything outside the allowed values throws `LIST_QUERY_INVALID`.
 
-## Tag filters need stored mode
+## Tag filters
 
-`tags`, `tagsAll`, and `tagCategory` need stored metadata. Lite throws `DESCRIPTION_REQUIRES_DATABASE`. They do not need a Gemini key. Manual tags and Gemini tags are both visible.
+`tags`, `tagsAll`, and `tagCategory` read the host database. They do not need a Gemini key. Manual tags and Gemini tags are both visible.
 
 | Query | Rule |
 | --- | --- |
@@ -39,9 +39,9 @@ Anything outside the allowed values throws `LIST_QUERY_INVALID`.
 | `tagsAll` | Asset has every one of these tag names |
 | `tagCategory` | Only tags in this category count for `tags` and `tagsAll`. Alone, it requires at least one tag in the category |
 
-## Filters that need stored mode and a Gemini key
+## Filters that need a Gemini key
 
-`q`, `descriptionStatus`, and `hasDescription` need stored mode and `FILEVORA_GEMINI_API_KEY`. Lite throws `DESCRIPTION_REQUIRES_DATABASE`. Stored mode without a key throws `DESCRIPTION_NOT_CONFIGURED`.
+`q`, `descriptionStatus`, and `hasDescription` need `FILEVORA_GEMINI_API_KEY`. A missing key throws `DESCRIPTION_NOT_CONFIGURED`.
 
 | Query | Rule |
 | --- | --- |

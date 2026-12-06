@@ -7,8 +7,9 @@ namespace Filevora\Security;
 use Filevora\Worker\Resp;
 
 /**
- * Optional Redis map of signed delivery URLs. Keys live under filevora:delivery:.
- * A missing Redis, a disabled flag, or any command error leaves delivery working.
+ * Redis map of ready delivery URLs. Keys live under filevora:delivery:.
+ * Turn it off with FILEVORA_DELIVERY_URL_CACHE_ENABLED=false. A command error
+ * leaves delivery working: the URL is signed again.
  */
 final class DeliveryCache
 {

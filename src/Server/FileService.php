@@ -6,7 +6,6 @@ namespace Filevora\Server;
 
 use Filevora\Descriptions\Gemini;
 use Filevora\Http\CurlClient;
-use Filevora\Metadata\LiteStore;
 use Filevora\Metadata\SqlStore;
 use Filevora\Metadata\Store;
 use Filevora\Mime;
@@ -26,7 +25,6 @@ use Filevora\Safety\Scanner;
 use Filevora\Search\Cursor;
 use Filevora\Security\DeliveryCache;
 use Filevora\Security\Tokens;
-use Filevora\Storage\FilesystemStorage;
 use Filevora\Storage\Keys;
 use Filevora\Storage\S3Storage;
 use Filevora\Storage\Storage;
@@ -81,12 +79,7 @@ final class FileService
         if ($this->storage instanceof Storage) {
             return $this->storage;
         }
-        $driver = $this->config['storage']['driver'];
-        if ($driver === 's3') {
-            $this->storage = new S3Storage($this->config['storage']['s3']);
-        } else {
-            $this->storage = new FilesystemStorage((string) $this->config['storage']['root']);
-        }
+        $this->storage = new S3Storage($this->config['storage']['s3']);
 
         return $this->storage;
     }
@@ -96,11 +89,7 @@ final class FileService
         if ($this->metadata instanceof Store) {
             return $this->metadata;
         }
-        if ($this->config['metadata']['mode'] === 'lite') {
-            $this->metadata = new LiteStore($this->storage());
-        } else {
-            $this->metadata = SqlStore::open($this->config['metadata']);
-        }
+        $this->metadata = SqlStore::open($this->config['metadata']);
 
         return $this->metadata;
     }
@@ -185,7 +174,7 @@ final class FileService
         $now = Support::nowIso();
         $fileId = Support::createId('file');
         $sessionId = Support::createId('upl');
-        $transport = $this->config['storage']['driver'] === 's3' ? 's3-multipart' : 'chunked-http';
+        $transport = 'chunked-http';
         $file = $this->newAsset($fileId, $tenant, $owner, $filename, $mime, $bytes, $visibility, $preset, $metadata, $now);
         $session = [
             'id' => $sessionId,
@@ -214,17 +203,6 @@ final class FileService
                 $this->markDescribePending($file['id']);
             }
         });
-        if ($transport === 's3-multipart') {
-            $key = Keys::originalKey($tenant, $fileId, $mime);
-            try {
-                $upload = $this->s3()->createMultipartUpload($key, $mime);
-            } catch (\Throwable) {
-                throw \Filevora\fail('STORAGE_UNAVAILABLE');
-            }
-            $session['storage_upload_id'] = $upload['uploadId'];
-            $session['object_key'] = $key;
-            $this->store()->saveSession($session);
-        }
 
         return $this->presentSession($session);
     }
@@ -693,9 +671,6 @@ final class FileService
                 $ids[] = $id;
             }
         }
-        if ($this->config['metadata']['mode'] === 'lite' && count($ids) > 20) {
-            throw \Filevora\fail('FEATURE_REQUIRES_STORED_MODE', ['message' => 'Lite batch get is capped at 20 asset ids.']);
-        }
         $detailed = count($ids) <= 20;
         $out = [];
         foreach ($ids as $id) {
@@ -715,11 +690,6 @@ final class FileService
     public function list(array $query, array $ctx): array
     {
         $parsed = ListQuery::parse($query);
-        if (!empty($parsed['favorited']) && $this->config['metadata']['mode'] !== 'stored') {
-            throw \Filevora\fail('FEATURE_REQUIRES_STORED_MODE', [
-                'message' => 'Favorites need stored metadata. Set FILEVORA_DATABASE_URL.',
-            ]);
-        }
         $this->assertListMode($parsed);
         $rows = $this->matching($ctx, $parsed);
         $limit = $parsed['limit'];
@@ -741,9 +711,6 @@ final class FileService
     /** @param array<string, mixed> $query @param array<string, mixed> $ctx */
     public function listAssetIds(array $query, array $ctx): array
     {
-        if ($this->config['metadata']['mode'] !== 'stored') {
-            throw \Filevora\fail('FEATURE_REQUIRES_STORED_MODE');
-        }
         $page = $this->list($query, $ctx);
 
         return [
@@ -755,9 +722,6 @@ final class FileService
     /** @param array<string, mixed> $input @param array<string, mixed> $ctx */
     public function semanticSearch(array $input, array $ctx): array
     {
-        if ($this->config['metadata']['mode'] !== 'stored') {
-            throw \Filevora\fail('DESCRIPTION_REQUIRES_DATABASE');
-        }
         if ($this->config['gemini']['apiKey'] === '') {
             throw \Filevora\fail('DESCRIPTION_NOT_CONFIGURED');
         }
@@ -1092,7 +1056,6 @@ final class FileService
      */
     public function replaceTags(string $assetId, array $tags, array $ctx): array
     {
-        $this->requireStored('Tags');
         $this->requireAsset($assetId, $ctx);
         $this->store()->replaceTags($assetId, $this->normaliseManualTags($tags), 'manual');
 
@@ -1105,7 +1068,6 @@ final class FileService
      */
     public function addTags(string $assetId, array $tags, array $ctx): array
     {
-        $this->requireStored('Tags');
         $this->requireAsset($assetId, $ctx);
         $this->store()->addManualTags($assetId, $this->normaliseManualTags($tags));
 
@@ -1118,7 +1080,6 @@ final class FileService
      */
     public function removeTags(string $assetId, array $tags, array $ctx): array
     {
-        $this->requireStored('Tags');
         $this->requireAsset($assetId, $ctx);
         $this->store()->removeManualTags($assetId, $this->normaliseManualTags($tags));
 
@@ -1128,7 +1089,6 @@ final class FileService
     /** @param array<string, mixed> $ctx */
     public function setFavorite(string $assetId, bool $favorite, array $ctx): array
     {
-        $this->requireStored('Favorites');
         $this->requireAsset($assetId, $ctx);
         $this->store()->setFavorite($this->tenant($ctx), (string) $ctx['principal']['id'], $assetId, $favorite);
 
@@ -1620,9 +1580,6 @@ final class FileService
 
     public function migrate(): array
     {
-        if ($this->config['metadata']['mode'] !== 'stored') {
-            throw \Filevora\fail('FEATURE_REQUIRES_STORED_MODE');
-        }
         $this->store()->migrate();
 
         return ['ok' => true, 'mode' => 'stored'];
@@ -1817,9 +1774,6 @@ final class FileService
         }
         if (($row['description_status'] ?? '') === 'failed' && !$allowOriginal) {
             return;
-        }
-        if ($this->config['metadata']['mode'] !== 'stored') {
-            throw \Filevora\fail('DESCRIPTION_REQUIRES_DATABASE');
         }
         if ($this->config['gemini']['apiKey'] === '') {
             throw \Filevora\fail('DESCRIPTION_NOT_CONFIGURED');
@@ -2224,20 +2178,9 @@ final class FileService
     /** @param array<string, mixed> $filters */
     private function assertListMode(array $filters): void
     {
-        $tagFilter = $filters['tags'] !== [] || $filters['tagsAll'] !== [] || $filters['tagCategory'] !== null;
         $descriptionFilter = $filters['q'] !== null || $filters['descriptionStatus'] !== null || $filters['hasDescription'] !== null;
-        if ($tagFilter && $this->config['metadata']['mode'] !== 'stored') {
-            throw \Filevora\fail('DESCRIPTION_REQUIRES_DATABASE', [
-                'message' => 'Tag filters need a database. Set FILEVORA_DATABASE_URL.',
-            ]);
-        }
         if (!$descriptionFilter) {
             return;
-        }
-        if ($this->config['metadata']['mode'] !== 'stored') {
-            throw \Filevora\fail('DESCRIPTION_REQUIRES_DATABASE', [
-                'message' => 'Description filters need a database. Set FILEVORA_DATABASE_URL.',
-            ]);
         }
         if ($this->config['gemini']['apiKey'] === '') {
             throw \Filevora\fail('DESCRIPTION_NOT_CONFIGURED', [
@@ -2688,16 +2631,6 @@ final class FileService
         return '{}';
     }
 
-    private function requireStored(string $feature): void
-    {
-        if ($this->config['metadata']['mode'] === 'stored') {
-            return;
-        }
-        throw \Filevora\fail('FEATURE_REQUIRES_STORED_MODE', [
-            'message' => $feature . ' requires stored metadata mode.',
-        ]);
-    }
-
     /**
      * @param list<mixed> $tags
      * @return list<array{tag:string,category:string}>
@@ -2751,9 +2684,6 @@ final class FileService
         $wanted = $flag === true || ($flag === null && $this->config['gemini']['describeAssets'] === true);
         if ($flag === false || !$wanted) {
             return false;
-        }
-        if ($this->config['metadata']['mode'] !== 'stored') {
-            throw \Filevora\fail('DESCRIPTION_REQUIRES_DATABASE');
         }
         if ($this->config['gemini']['apiKey'] === '') {
             throw \Filevora\fail('DESCRIPTION_NOT_CONFIGURED');

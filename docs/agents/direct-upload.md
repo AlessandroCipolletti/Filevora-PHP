@@ -1,6 +1,6 @@
 # Direct upload
 
-`POST /uploads/direct` requires `storage.driver = s3`. Filesystem storage throws `INVALID_CONFIG` with the message `Direct upload needs S3 storage`.
+`POST /uploads/direct` writes to S3. `createFiles` already requires `storage.driver` `s3` and a bucket.
 
 The client PUTs bytes to S3. Filevora never receives the body on this route. After the PUT, `POST /uploads/direct/:sessionId/complete` downloads the object, sniffs it, and runs the same preset path as a chunked upload.
 
@@ -16,4 +16,4 @@ Visibility on this path is always `private` at create time. Change it afterwards
 
 S3 requests are Signature V4 through curl. Production chunk size must be at least 5 MiB. A custom endpoint sets `forcePathStyle` unless `FILES_S3_FORCE_PATH_STYLE` says otherwise.
 
-`createUploadSession` on S3 uses multipart as well (`transport: s3-multipart`) and `partUploadUrls` returns the presigned part map. `writePart` is the filesystem path.
+`createUploadSession` uses `chunked-http`. `writePart` stores each part as an S3 object, and `completeUpload` concatenates them into the original. `partUploadUrls` is empty for that transport. Presigned part URLs belong to `POST /uploads/direct` when the mode is `multipart`.

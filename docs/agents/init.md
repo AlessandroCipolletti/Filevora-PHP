@@ -3,8 +3,8 @@
 `php bin/filevora init` writes a host stub. It does not install Composer packages, start Docker, or migrate a database.
 
 ```bash
-php bin/filevora init --framework plain --mode lite
-php bin/filevora init --mode stored --database-url 'sqlite://./.files/filevora.sqlite'
+php bin/filevora init --framework plain
+php bin/filevora init --database-url 'sqlite://./.files/filevora.sqlite'
 php bin/filevora init --profile local-s3
 php bin/filevora init --dry-run --json
 ```

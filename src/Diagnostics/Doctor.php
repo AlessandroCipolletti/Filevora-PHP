@@ -23,7 +23,8 @@ final class Doctor
         $checks[] = $this->check('php', true, $php ? 'pass' : 'fail', $php ? 'PHP ' . PHP_VERSION : 'PHP 8.2 or newer is required.', $php ? null : 'DOCTOR_PHP');
         $checks[] = $this->check('config', true, 'pass', 'Configuration resolved.', null);
         $mode = $this->files->config['metadata']['mode'];
-        $checks[] = $this->check('mode', true, 'pass', 'Metadata mode is ' . $mode . '.', null);
+        $driver = $this->files->config['metadata']['driver'];
+        $checks[] = $this->check('mode', true, 'pass', 'Metadata mode is ' . $mode . ' (' . $driver . ').', null);
         $storageOk = $this->storageRoundtrip();
         $checks[] = $this->check('storage', true, $storageOk ? 'pass' : 'fail', $storageOk ? 'Storage read and write succeeded.' : 'Storage round-trip failed.', $storageOk ? null : 'DOCTOR_STORAGE_ROUNDTRIP');
         $meta = $this->metadata();
@@ -55,8 +56,8 @@ final class Doctor
         $checks[] = $this->check('signing', false, (!$private || $signed) ? 'pass' : 'warn', $signed ? 'A signing secret is set.' : 'Private delivery has no FILEVORA_SIGNING_SECRET. Non-production uses the built-in test secret.', (!$private || $signed) ? null : 'DOCTOR_SIGNING_SECRET');
         $names = array_map(static fn ($preset) => $preset['name'], Presets::summaries($this->files->config['presets']));
         $checks[] = $this->check('presets', false, 'pass', 'Default preset ' . $this->files->config['defaults']['preset'] . ', thumbnail width ' . $this->files->config['defaults']['thumbnailWidth'] . '. Presets: ' . implode(', ', $names) . '.', null);
-        $described = $this->files->config['metadata']['mode'] === 'stored' && $this->files->config['gemini']['apiKey'] !== '';
-        $checks[] = $this->check('descriptions', false, $described ? 'pass' : 'warn', $described ? 'Descriptions use ' . $this->files->config['gemini']['model'] . ' and ' . $this->files->config['gemini']['embeddingModel'] . '.' : 'Descriptions are off until stored mode and FILEVORA_GEMINI_API_KEY are set.', $described ? null : 'DESCRIPTION_NOT_CONFIGURED');
+        $described = $this->files->config['gemini']['apiKey'] !== '';
+        $checks[] = $this->check('descriptions', false, $described ? 'pass' : 'warn', $described ? 'Descriptions use ' . $this->files->config['gemini']['model'] . ' and ' . $this->files->config['gemini']['embeddingModel'] . '.' : 'Descriptions are off. Set FILEVORA_GEMINI_API_KEY to send assets to Gemini.', $described ? null : 'DESCRIPTION_NOT_CONFIGURED');
         $ok = true;
         foreach ($checks as $check) {
             if ($check['required'] && $check['status'] !== 'pass') {
@@ -124,9 +125,6 @@ final class Doctor
 
     private function metadata(): bool
     {
-        if ($this->files->config['metadata']['mode'] === 'lite') {
-            return true;
-        }
         try {
             $this->files->store()->migrate();
 
@@ -141,7 +139,7 @@ final class Doctor
     {
         $url = (string) ($this->files->config['queue']['redisUrl'] ?? '');
         if ($url === '') {
-            return $this->check('redis', false, 'warn', 'REDIS_URL is unset. The worker uses the local filesystem queue.', 'DOCTOR_REDIS_UNSET');
+            return $this->check('redis', true, 'fail', 'REDIS_URL is not set.', 'DOCTOR_REDIS_UNSET');
         }
         $parts = parse_url($url);
         $host = $parts['host'] ?? '127.0.0.1';
@@ -169,7 +167,7 @@ final class Doctor
             'delivery-url-cache',
             false,
             'pass',
-            $active ? 'Delivery URL cache uses Redis under filevora:delivery:.' : 'Delivery URL cache is off.',
+            $active ? 'Ready delivery URL maps are cached in Redis under filevora:delivery:.' : 'Delivery URL cache is off. Set FILEVORA_DELIVERY_URL_CACHE_ENABLED to a value other than false to cache signed URL maps.',
             null,
         );
     }

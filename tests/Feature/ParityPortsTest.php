@@ -125,19 +125,19 @@ final class ParityPortsTest extends TestCase
         $files->storage()->putObject('tenant/fresh.webp', 'new', 'image/webp');
         $files->storage()->putObject('kept/file_original.png', 'orig', 'image/png');
         $files->storage()->putObject('kept/file_thumb.webp', 'thumb', 'image/webp');
-        touch($files->storage()->localPath('tenant/orphan.webp'), time() - 180);
-        touch($files->storage()->localPath('kept/file_thumb.webp'), time() - 180);
+        touch(\Filevora\Testing\LocalStack::objectBin('tenant/orphan.webp'), time() - 180);
+        touch(\Filevora\Testing\LocalStack::objectBin('kept/file_thumb.webp'), time() - 180);
 
         $dry = $files->retentionSweep(['dryRun' => true], $this->ctx);
         $this->assertSame(['tenant/orphan.webp'], array_column($dry['orphans'], 'path'));
         $this->assertSame('version-without-original', $dry['orphans'][0]['reason']);
-        $this->assertFileExists($files->storage()->localPath('tenant/orphan.webp'));
+        $this->assertNotNull($files->storage()->headObject('tenant/orphan.webp'));
 
         $live = $files->retentionSweep(['dryRun' => false], $this->ctx);
         $this->assertSame(['tenant/orphan.webp'], array_column($live['orphans'], 'path'));
-        $this->assertFileDoesNotExist($files->storage()->localPath('tenant/orphan.webp'));
-        $this->assertFileExists($files->storage()->localPath('kept/file_thumb.webp'));
-        $this->assertFileExists($files->storage()->localPath('tenant/fresh.webp'));
+        $this->assertNull($files->storage()->headObject('tenant/orphan.webp'));
+        $this->assertNotNull($files->storage()->headObject('kept/file_thumb.webp'));
+        $this->assertNotNull($files->storage()->headObject('tenant/fresh.webp'));
     }
 
     #[Group('cap:doctor')]

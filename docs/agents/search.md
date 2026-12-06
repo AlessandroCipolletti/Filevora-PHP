@@ -2,7 +2,7 @@
 
 `POST /files/semantic-search` and `$files->semanticSearch($input, $ctx)`.
 
-Required: stored mode, `FILEVORA_GEMINI_API_KEY`, and `query` of 1–2000 characters after whitespace collapse.
+Required: `FILEVORA_GEMINI_API_KEY` and `query` of 1–2000 characters after whitespace collapse. Embeddings are rows in the host database.
 
 | Field | Default | Constraint |
 | --- | --- | --- |

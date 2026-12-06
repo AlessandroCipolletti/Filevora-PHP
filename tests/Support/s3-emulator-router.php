@@ -152,8 +152,11 @@ if ($method === 'GET' && $key === '' && ($query['list-type'] ?? '') === '2') {
         if (!is_array($meta) || !str_starts_with((string) $meta['key'], $prefix)) {
             continue;
         }
-        $size = (int) filesize(substr($metaFile, 0, -5) . '.bin');
-        $contents .= '<Contents><Key>' . htmlspecialchars((string) $meta['key'], ENT_XML1) . '</Key><Size>' . $size . '</Size><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>"' . $meta['etag'] . '"</ETag></Contents>';
+        $bin = substr($metaFile, 0, -5) . '.bin';
+        clearstatcache(true, $bin);
+        $size = (int) filesize($bin);
+        $modified = gmdate('Y-m-d\TH:i:s.000\Z', (int) (filemtime($bin) ?: time()));
+        $contents .= '<Contents><Key>' . htmlspecialchars((string) $meta['key'], ENT_XML1) . '</Key><Size>' . $size . '</Size><LastModified>' . $modified . '</LastModified><ETag>"' . $meta['etag'] . '"</ETag></Contents>';
     }
     $xml('<ListBucketResult><Name>' . htmlspecialchars($bucket, ENT_XML1) . '</Name><Prefix>' . htmlspecialchars($prefix, ENT_XML1) . '</Prefix><IsTruncated>false</IsTruncated>' . $contents . '</ListBucketResult>');
 

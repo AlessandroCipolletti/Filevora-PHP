@@ -24,7 +24,7 @@ final class Config
         $storageDriverIn = $merged['storage']['driver'] ?? null;
         if ($providerIn === 'managed' || $providerIn === 'hybrid' || $storageDriverIn === 'managed') {
             throw \Filevora\fail('FEATURE_NOT_AVAILABLE', [
-                'message' => 'The managed Filevora provider is not available. Use filesystem or your own S3 storage.',
+                'message' => 'The managed Filevora provider is not available. Use your own database, Redis, and S3.',
                 'context' => ['provider' => $providerIn ?? $storageDriverIn, 'reserved' => true],
             ]);
         }
@@ -36,7 +36,7 @@ final class Config
         }
         if (($merged['processing']['mode'] ?? null) === 'sync' && $sdkEnv !== 'test') {
             throw \Filevora\fail('INVALID_CONFIG', [
-                'message' => 'processing.mode "sync" runs jobs in the caller and is only available when env is test. Use filevora/testing.',
+                'message' => 'processing.mode "sync" runs jobs in the caller and is only available when env is test.',
             ]);
         }
 
@@ -44,24 +44,26 @@ final class Config
         if (!in_array($provider, ['embedded', 'distributed'], true)) {
             throw self::invalid('provider');
         }
-        $storageDriver = $storageDriverIn ?? 'filesystem';
-        if (!in_array($storageDriver, ['filesystem', 's3'], true)) {
-            throw self::invalid('storage.driver');
+        if ($storageDriverIn !== null && $storageDriverIn !== 's3') {
+            throw \Filevora\fail('INVALID_CONFIG', [
+                'message' => 'Storage must be S3. Set storage.driver to s3 and FILES_S3_BUCKET.',
+            ]);
         }
+        $storageDriver = 's3';
         $hostFile = $merged['metadata']['filename'] ?? null;
         $hostUrl = $merged['metadata']['url'] ?? null;
         $database = $hostUrl ?: $hostFile;
-        if (($merged['metadata']['mode'] ?? null) === 'stored' && !$database) {
+        if (!$database) {
             throw \Filevora\fail('INVALID_CONFIG', [
-                'message' => 'Stored mode needs FILEVORA_DATABASE_URL. Stored mode supports PostgreSQL (postgres:// or postgresql://), MySQL/MariaDB (mysql:// or mariadb://), and SQLite (sqlite:// or a file path). Omit the database URL to run in lite mode.',
+                'message' => 'FILEVORA_DATABASE_URL is required. ' . self::supportedDatabases(),
             ]);
         }
-        $metadataMode = $merged['metadata']['mode'] ?? ($database ? 'stored' : 'lite');
-        if (!in_array($metadataMode, ['lite', 'stored'], true)) {
+        if (isset($merged['metadata']['mode']) && $merged['metadata']['mode'] !== 'stored') {
             throw self::invalid('metadata.mode');
         }
-        $hostDb = $metadataMode === 'stored' && $database ? self::hostDatabase((string) $database) : null;
-        $metadataDriver = $hostDb['driver'] ?? 'sqlite';
+        $metadataMode = 'stored';
+        $hostDb = self::hostDatabase((string) $database);
+        $metadataDriver = $hostDb['driver'];
         $mode = $merged['processing']['mode'] ?? ($provider === 'distributed' ? 'distributed' : 'worker');
         if (!in_array($mode, ['worker', 'inline', 'distributed', 'sync'], true)) {
             throw self::invalid('processing.mode');
@@ -79,7 +81,7 @@ final class Config
                 'message' => 'Public visibility requires defaults.allowPublicFiles or FILES_ALLOW_PUBLIC_FILES=true.',
             ]);
         }
-        if ($storageDriver === 's3' && empty($merged['storage']['s3']['bucket'])) {
+        if (empty($merged['storage']['s3']['bucket'])) {
             throw \Filevora\fail('INVALID_CONFIG', ['message' => 'S3 storage requires storage.s3.bucket or FILES_S3_BUCKET.']);
         }
         $retention = $merged['retention'] ?? [];
@@ -88,17 +90,10 @@ final class Config
                 'message' => 'Retention is enabled but neither max age nor an inactivity TTL is set.',
             ]);
         }
-        $needsAck = $storageDriver === 'filesystem' || ($metadataMode === 'stored' && $metadataDriver === 'sqlite');
-        if ($sdkEnv === 'production' && $needsAck && !$singleHost) {
+        if ($sdkEnv === 'production' && $metadataDriver === 'sqlite' && !$singleHost) {
             throw \Filevora\fail('UNSAFE_PRODUCTION_CONFIG', [
-                'message' => 'Production filesystem or SQLite storage requires singleHostAcknowledged.',
+                'message' => 'Production SQLite metadata requires singleHostAcknowledged.',
                 'context' => ['storageDriver' => $storageDriver, 'metadataDriver' => $metadataDriver],
-            ]);
-        }
-        if ($sdkEnv === 'production' && $storageDriver === 'filesystem' && self::ephemeral($root)) {
-            throw \Filevora\fail('UNSAFE_PRODUCTION_CONFIG', [
-                'message' => 'Production filesystem storage cannot use an ephemeral temp directory.',
-                'context' => ['root' => $root],
             ]);
         }
         if (($runtime === 'serverless' || $runtime === 'edge') && $mode === 'worker' && $spawn === 'on-demand') {
@@ -109,7 +104,7 @@ final class Config
                 'message' => 'Distributed processing cannot auto-spawn a worker. Deploy `filevora worker` separately.',
             ]);
         }
-        if ($provider === 'distributed' && ($storageDriver !== 's3' || $metadataDriver !== 'postgres')) {
+        if ($provider === 'distributed' && $metadataDriver !== 'postgres') {
             throw \Filevora\fail('INVALID_CONFIG', ['message' => 'Distributed mode requires S3-compatible storage and Postgres metadata.']);
         }
 
@@ -119,7 +114,7 @@ final class Config
 
         $chunkBytes = (int) ($merged['upload']['chunkBytes'] ?? ($merged['storage']['s3']['partSizeBytes'] ?? 8 * 1024 * 1024));
         self::bounds('upload.chunkBytes', $chunkBytes, 64 * 1024, 5 * 1024 * 1024 * 1024);
-        if ($chunkBytes < 5 * 1024 * 1024 && $storageDriver === 's3' && $sdkEnv === 'production') {
+        if ($chunkBytes < 5 * 1024 * 1024 && $sdkEnv === 'production') {
             throw \Filevora\fail('INVALID_CONFIG', ['message' => 'S3 part size must be at least 5 MiB in production, except the final part.']);
         }
         $signing = self::signingSecrets(
@@ -158,7 +153,7 @@ final class Config
             'metadata' => [
                 'mode' => $metadataMode,
                 'driver' => $metadataDriver,
-                'filename' => (string) ($hostDb['filename'] ?? ''),
+                'filename' => $hostDb['filename'],
                 'schema' => (string) ($merged['metadata']['schema'] ?? 'filevora'),
                 'autoMigrate' => ($merged['metadata']['autoMigrate'] ?? true) !== false,
             ],
@@ -287,13 +282,12 @@ final class Config
                 'port' => (int) ($env['FILEVORA_CLAMAV_PORT'] ?? 3310),
             ];
         }
-        if ($resolved['metadata']['mode'] !== 'stored') {
-            if ($resolved['gemini']['apiKey'] !== '' || $resolved['gemini']['describeAssets']) {
-                throw \Filevora\fail('DESCRIPTION_REQUIRES_DATABASE', [
-                    'message' => 'Descriptions are stored in the database so queries over assets stay fast. Lite mode keeps only asset cards and cannot store them. Set FILEVORA_DATABASE_URL to postgres:// or postgresql://, mysql:// or mariadb://, or sqlite://./filevora.sqlite, then run filevora migrate.',
-                ]);
-            }
-        } elseif ($resolved['gemini']['describeAssets'] && $resolved['gemini']['apiKey'] === '') {
+        if ($resolved['queue']['redisUrl'] === '') {
+            throw \Filevora\fail('INVALID_CONFIG', [
+                'message' => 'REDIS_URL is required. Filevora runs processing jobs on Redis. Start php bin/filevora worker as a separate process.',
+            ]);
+        }
+        if ($resolved['gemini']['describeAssets'] && $resolved['gemini']['apiKey'] === '') {
             throw \Filevora\fail('DESCRIPTION_NOT_CONFIGURED', [
                 'message' => 'A description cannot be created without a Gemini API key. Set FILEVORA_GEMINI_API_KEY to a key from Google AI Studio. Descriptions stay off until that variable is set.',
             ]);
@@ -393,7 +387,6 @@ final class Config
             $opt['storage'] = $storage;
         }
         $meta = [];
-        $set($meta, 'mode', $env['FILEVORA_METADATA_MODE'] ?? null);
         $db = $env['FILEVORA_DATABASE_URL'] ?? ($env['FILES_POSTGRES_URL'] ?? null);
         $set($meta, 'url', $db);
         $auto = $bool($env, 'FILEVORA_AUTO_MIGRATE');
@@ -763,19 +756,9 @@ final class Config
         return 'long-running';
     }
 
-    private static function ephemeral(string $root): bool
+    private static function supportedDatabases(): string
     {
-        $tmp = rtrim(sys_get_temp_dir(), '/');
-        $path = $root;
-        if (is_dir($root)) {
-            $real = realpath($root);
-            if ($real !== false) {
-                $path = $real;
-            }
-        }
-        $path = rtrim($path, '/');
-
-        return $path === $tmp || $path === '/tmp' || str_starts_with($path . '/', $tmp . '/') || str_starts_with($path . '/', '/tmp/');
+        return 'Stored mode supports PostgreSQL (postgres:// or postgresql://), MySQL/MariaDB (mysql:// or mariadb://), and SQLite (sqlite:// or a file path).';
     }
 
     private static function bounds(string $path, int $value, int $min, int $max): void

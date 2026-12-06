@@ -20,7 +20,7 @@ Catch `Filevora\Errors\FileSdkError`. Use `Filevora\isFileSdkError($error)`.
 
 | Method | Returns |
 | --- | --- |
-| `createUploadSession($input, $ctx)` | Session. `id`, `assetId`, `partSize`, `partCount`, `transport` (`chunked-http` or `s3-multipart`) |
+| `createUploadSession($input, $ctx)` | Session. `id`, `assetId`, `partSize`, `partCount`, `transport` (`chunked-http`). Parts are objects in S3 and are concatenated on complete |
 | `getUploadSession($sessionId, $ctx)` | Same shape, including `receivedParts` |
 | `partUploadUrls($sessionId, $ctx)` | Map of part number to presigned URL. Empty unless transport is `s3-multipart` |
 | `writePart($sessionId, $partNumber, $body, $ctx)` | `{partNumber, etag, bytes}`. `$body` is a string or a PSR-7 `StreamInterface`. Stream bodies are copied to storage without being held in memory. Body length must equal the expected part size (`UPLOAD_SIZE_MISMATCH`) |
@@ -48,11 +48,11 @@ Part size default is 8388608. Schema minimum is 65536. Maximum parts is 10000. S
 | `get($fileId, $ctx, $options = [])` | `ASSET_NOT_FOUND` when missing, deleted, or aborted. `options['detailed']` adds width and height |
 | `getMany($assetIds, $ctx)` | Skips `ASSET_NOT_FOUND`. Other errors throw |
 | `list($query, $ctx)` | `{items, nextCursor}`. See [list.md](list.md) |
-| `listAssetIds($query, $ctx)` | Stored mode only. Lite throws `FEATURE_REQUIRES_STORED_MODE` |
+| `listAssetIds($query, $ctx)` | Id page from the host database |
 | `delete($fileId, $ctx)` | `void`. Marks `deleted_at` and deletes objects under the asset prefix |
-| `semanticSearch($input, $ctx)` | Stored mode and a Gemini key. See [search.md](search.md) |
+| `semanticSearch($input, $ctx)` | Needs a Gemini key. See [search.md](search.md) |
 
-A file record includes `id`, `tenantId`, `ownerId`, `originalName`, `declaredMime`, `detectedMime`, `bytes`, `checksum`, `visibility`, `uploadState`, `processingState`, `preset`, `metadata` (webhook secret removed), `attrs` (host string keys only), `tags` (`{tag, category}`), `libraryHidden`, `textContent`, `variants`, and `asset`. Stored mode with a principal also includes `favorited`. `asset.kind` is `image`, `video`, `audio`, `pdf`, `office`, `tabular`, `text`, or `other`. A text asset is `text`. `asset.processingStatus` maps `ready` to `completed`.
+A file record includes `id`, `tenantId`, `ownerId`, `originalName`, `declaredMime`, `detectedMime`, `bytes`, `checksum`, `visibility`, `uploadState`, `processingState`, `preset`, `metadata` (webhook secret removed), `attrs` (host string keys only), `tags` (`{tag, category}`), `libraryHidden`, `textContent`, `favorited`, `variants`, and `asset`. `asset.kind` is `image`, `video`, `audio`, `pdf`, `office`, `tabular`, `text`, or `other`. A text asset is `text`. `asset.processingStatus` maps `ready` to `completed`.
 
 ## Delivery
 
@@ -67,13 +67,13 @@ A file record includes `id`, `tenantId`, `ownerId`, `originalName`, `declaredMim
 | `setVisibility($assetId, $visibility, $ctx)` | `public` or `private`. Public requires `defaults.allowPublicFiles` |
 | `revokeUrls($assetId, $ctx)` | Rotates `url_salt`. Old tokens throw `DELIVERY_REVOKED`. Drops the delivery URL cache |
 | `patchAttrs($assetId, $attrs, $ctx, $mode = 'merge')` | Merge or replace host attributes. At most 64 keys. Key `/^[A-Za-z0-9_.:-]{1,64}$/`, must not start with `filevora`. Each value is a string of at most 4000 characters. The JSON object is at most 32768 bytes. A bad bag is `INVALID_CONFIG` |
-| `replaceTags($assetId, $tags, $ctx)` | Stored mode. Replaces `origin=manual` tags only. See the tag rules below |
-| `addTags($assetId, $tags, $ctx)` | Stored mode. Inserts manual tags. A matching Gemini tag becomes manual |
-| `removeTags($assetId, $tags, $ctx)` | Stored mode. Deletes matching manual tags |
-| `setFavorite($assetId, $favorite, $ctx)` | Stored mode. Per principal inside the tenant |
+| `replaceTags($assetId, $tags, $ctx)` | Replaces `origin=manual` tags only. See the tag rules below |
+| `addTags($assetId, $tags, $ctx)` | Inserts manual tags. A matching Gemini tag becomes manual |
+| `removeTags($assetId, $tags, $ctx)` | Deletes matching manual tags |
+| `setFavorite($assetId, $favorite, $ctx)` | Per principal inside the tenant |
 | `setLibraryHidden($assetId, $hidden, $ctx)` | Hides the asset from the default list |
 
-Manual tags: the name is lowercased and must match `/^[a-z0-9][a-z0-9_-]*$/` with length at most 64. Category defaults to `custom`. Allowed categories: `subject`, `action`, `style`, `purpose`, `emotion`, `kind`, `language`, `custom`. At most 32 tags. Duplicates collapse on `category:tag`. A bad tag is `INVALID_CONFIG`. Lite throws `FEATURE_REQUIRES_STORED_MODE`.
+Manual tags: the name is lowercased and must match `/^[a-z0-9][a-z0-9_-]*$/` with length at most 64. Category defaults to `custom`. Allowed categories: `subject`, `action`, `style`, `purpose`, `emotion`, `kind`, `language`, `custom`. At most 32 tags. Duplicates collapse on `category:tag`. A bad tag is `INVALID_CONFIG`.
 
 ## Processing
 
@@ -99,7 +99,7 @@ Sync mode (`env: test`) runs the job before `transform` returns. The return valu
 
 `retentionSweep(['dryRun' => bool], $ctx)`, `touch($fileId, $ctx)`, `doctor()`, `migrate()`, `close()`, `ensureWorker()`.
 
-`ensureWorker()` spawns a detached background `bin/filevora worker` process (writing `{storageRoot}/.filevora/worker-config.json` and checking `{storageRoot}/.filevora/worker-lease.json`) when `processing.mode === 'worker'`, `processing.spawn` is `auto` or `on-demand`, and storage is `filesystem`.
+`ensureWorker()` spawns a detached background `bin/filevora worker` process (writing `{storageRoot}/.filevora/worker-config.json` and checking `{storageRoot}/.filevora/worker-lease.json`) when `processing.mode === 'worker'` and `processing.spawn` is `auto` or `on-demand`. `storage.root` is that local directory even when objects are in S3.
 
 `doctor()` and `migrate()` do not take `$ctx`.
 

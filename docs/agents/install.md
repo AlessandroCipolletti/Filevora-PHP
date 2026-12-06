@@ -35,7 +35,13 @@ Test helpers (`Filevora\Testing\*`) are loaded only in development. See [testing
 
 ```php
 $files = createFiles([
-    'storage' => ['driver' => 'filesystem', 'root' => './.files/objects'],
+    'metadata' => ['url' => getenv('FILEVORA_DATABASE_URL') ?: 'sqlite://./.files/filevora.sqlite'],
+    'queue' => ['redisUrl' => getenv('REDIS_URL') ?: 'redis://127.0.0.1:6379'],
+    'storage' => [
+        'driver' => 's3',
+        'root' => './.files/objects',
+        's3' => ['bucket' => getenv('FILES_S3_BUCKET') ?: 'filevora', 'region' => 'us-east-1'],
+    ],
 ]);
 
 $ctx = ['principal' => ['id' => 'user-1', 'tenantId' => 'acme']];
@@ -58,13 +64,17 @@ $file = $files->completeUpload($session['id'], [], $ctx);
 
 Store `id` from the completed file. That is the asset id (`file_…`). The session id (`upl_…`) is only for the upload.
 
-## Modes
+## Required services
 
-Lite is the default: JSON cards under `{storageRoot}/.filevora/`. No database.
+`createFiles` requires a database, Redis, and S3. A missing piece throws `INVALID_CONFIG`.
 
-Stored mode starts when `FILEVORA_DATABASE_URL` or `metadata.url` is set: `postgres://`, `postgresql://`, `mysql://`, `mariadb://` (opened as MySQL), `sqlite://`, or a SQLite path. `FILEVORA_METADATA_MODE=lite` forces lite and drops the URL. Stored without a URL throws `INVALID_CONFIG`.
+`FILEVORA_DATABASE_URL` or `metadata.url` / `metadata.filename`: `postgres://`, `postgresql://`, `mysql://`, `mariadb://` (opened as MySQL), `sqlite://`, or a SQLite path. `FILEVORA_METADATA_MODE` is not read. Metadata is always stored.
 
-`php bin/filevora migrate` creates the tables in stored mode and throws `FEATURE_REQUIRES_STORED_MODE` in lite. Auto-migrate is on unless `FILEVORA_AUTO_MIGRATE` is false. Migrate creates `filevora_assets`, `filevora_asset_versions`, `filevora_asset_tags`, `filevora_asset_favorites`, and `filevora_asset_embeddings`.
+`REDIS_URL` or `FILES_REDIS_URL` is the processing queue. Jobs are Filevora Redis lists. Run `php bin/filevora worker` as a separate process.
+
+Object bytes go to S3. Set `storage.driver` to `s3` and `FILES_S3_BUCKET`. `storage.root` is a local directory for the worker lease and temporary files, not for object bytes.
+
+`php bin/filevora migrate` creates `filevora_assets`, `filevora_asset_versions`, `filevora_asset_tags`, `filevora_asset_favorites`, and `filevora_asset_embeddings`. Auto-migrate is on unless `FILEVORA_AUTO_MIGRATE` is false. Production SQLite needs `singleHostAcknowledged` or `FILES_SINGLE_HOST_ACK=true`.
 
 When you are wiring Filevora into a product (attrs, tags, favorites, `media-library`, proxy URLs), continue with [host-integration.md](host-integration.md).
 
@@ -72,6 +82,6 @@ When you are wiring Filevora into a product (attrs, tags, favorites, `media-libr
 
 Image derivatives use Imagick when `Imagick` exists, otherwise GD with WebP (`imagewebp`). Video and audio need `ffmpeg` and `ffprobe` on `PATH` (or `FILES_FFMPEG_PATH` / `FILES_FFPROBE_PATH`). PDF page images need `pdftoppm`. PDF merge, split, and page removal need `qpdf` or Ghostscript. Office conversion needs `soffice`.
 
-Extensions: `ext-curl` for S3, remote import, Gemini, and webhooks. `ext-pdo` with `pdo_sqlite`, `pdo_pgsql`, or `pdo_mysql` for stored mode. `ext-zip` for XLSX. `ext-zlib` for PNG metadata. `ext-gd` or `ext-imagick` for images.
+Extensions: `ext-curl` for S3, remote import, Gemini, and webhooks. `ext-pdo` with `pdo_sqlite`, `pdo_pgsql`, or `pdo_mysql` for the host database. `ext-zip` for XLSX. `ext-zlib` for PNG metadata. `ext-gd` or `ext-imagick` for images.
 
 Redis needs no extension: the worker speaks RESP itself.

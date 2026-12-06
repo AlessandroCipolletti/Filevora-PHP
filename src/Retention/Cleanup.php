@@ -117,9 +117,7 @@ final class Cleanup
             'processing_state' => 'deleted',
             'updated_at' => Support::nowIso(),
         ]);
-        if ($this->files->config['metadata']['mode'] === 'stored') {
-            $this->files->store()->deleteEmbedding((string) $row['id']);
-        }
+        $this->files->store()->deleteEmbedding((string) $row['id']);
     }
 
     /**

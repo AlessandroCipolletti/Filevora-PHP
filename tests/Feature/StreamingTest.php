@@ -11,10 +11,10 @@ use PHPUnit\Framework\Attributes\Group;
 
 final class StreamingTest extends TestCase
 {
-    #[Group('cap:filesystem-storage')]
+    #[Group('cap:s3-storage')]
     public function testOpenRangeReturnsExactlyTheRequestedBytes(): void
     {
-        $storage = $this->newFiles([], false)->storage();
+        $storage = $this->newFiles()->storage();
         $bytes = random_bytes(300_000);
         $storage->putObject('objects/range.bin', $bytes, 'application/octet-stream');
 
@@ -24,10 +24,10 @@ final class StreamingTest extends TestCase
         $this->assertSame(substr($bytes, 1_000, 4_096), $storage->getObjectRange('objects/range.bin', 1_000, 1_000 + 4_095));
     }
 
-    #[Group('cap:filesystem-storage')]
+    #[Group('cap:s3-storage')]
     public function testStreamedWriteAndReadRoundTripLargeObject(): void
     {
-        $storage = $this->newFiles([], false)->storage();
+        $storage = $this->newFiles()->storage();
         $bytes = random_bytes(3 * 1024 * 1024 + 17);
 
         $storage->putObjectStream('objects/large.bin', Utils::streamFor($bytes), 'application/octet-stream');

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Filevora\Tests\Feature;
 
 use Filevora\Support;
+use Filevora\Tests\Support\TestStack;
 use Filevora\Tests\TestCase;
 use PHPUnit\Framework\Attributes\Group;
 
@@ -49,7 +50,7 @@ final class CliTest extends TestCase
     #[Group('cap:cli')]
     public function testConfigValidateEmitsJson(): void
     {
-        [, $output] = $this->filevora('config validate --json');
+        [, $output] = $this->withServices(fn () => $this->filevora('config validate --json'));
 
         $this->assertIsArray(json_decode($output, true, 512, JSON_THROW_ON_ERROR));
     }
@@ -57,8 +58,54 @@ final class CliTest extends TestCase
     #[Group('cap:doctor')]
     public function testDoctorEmitsJson(): void
     {
-        [, $output] = $this->filevora('doctor --json');
+        [, $output] = $this->withServices(fn () => $this->filevora('doctor --json'));
 
         $this->assertIsArray(json_decode($output, true, 512, JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * The CLI reads the process environment. Point it at the shared Redis and S3 emulator.
+     *
+     * @param callable(): array{0: int, 1: string} $fn
+     * @return array{0: int, 1: string}
+     */
+    private function withServices(callable $fn): array
+    {
+        $dir = $this->tempDir('filevora-cli');
+        $vars = [
+            'FILEVORA_DATABASE_URL' => 'sqlite://' . $dir . '/meta.sqlite',
+            'REDIS_URL' => TestStack::redisUrl(),
+            'FILES_ENV' => 'test',
+            'FILES_STORAGE_DRIVER' => 's3',
+            'FILES_STORAGE_ROOT' => $dir . '/objects',
+            'FILES_S3_BUCKET' => 'filevora-test',
+            'FILES_S3_ENDPOINT' => TestStack::s3Endpoint(),
+            'FILES_S3_REGION' => 'us-east-1',
+            'FILES_S3_ACCESS_KEY_ID' => 'test',
+            'FILES_S3_SECRET_ACCESS_KEY' => 'test-secret-value',
+            'FILES_S3_FORCE_PATH_STYLE' => 'true',
+        ];
+        $previous = [];
+        foreach ($vars as $key => $value) {
+            $current = getenv($key);
+            $previous[$key] = $current === false ? null : $current;
+            putenv($key . '=' . $value);
+            $_ENV[$key] = $value;
+            $_SERVER[$key] = $value;
+        }
+        try {
+            return $fn();
+        } finally {
+            foreach ($previous as $key => $value) {
+                if ($value === null || $value === '') {
+                    putenv($key);
+                    unset($_ENV[$key], $_SERVER[$key]);
+                    continue;
+                }
+                putenv($key . '=' . $value);
+                $_ENV[$key] = $value;
+                $_SERVER[$key] = $value;
+            }
+        }
     }
 }

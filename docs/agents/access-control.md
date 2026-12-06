@@ -18,7 +18,7 @@ TTL is 30–86400 seconds. Default 900.
 
 `GET /public/:assetId/:version` does not check a token. It returns `DELIVERY_PRIVATE` unless `visibility` is `public`. Version `_original` or `original` is the original object. Any other segment must match a ready variant name.
 
-S3 originals in `getDeliveryUrls` are presigned S3 URLs. Variants still use `/content` tokens. Filesystem originals use `/content`.
+Originals in `getDeliveryUrls` are presigned S3 URLs. Variants still use `/content` tokens. `signProxyUrl` forces the original through `/content` as well.
 
 `signUrl` options: `version` (`_original` maps to token name `original`), `expiresIn`, `baseUrl`, `download`, `ip`, `disposition` (`inline` or `attachment`).
 

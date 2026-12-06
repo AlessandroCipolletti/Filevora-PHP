@@ -13,8 +13,8 @@ use PHPUnit\Framework\Attributes\Group;
 
 final class WorkerTest extends TestCase
 {
-    #[Group('cap:worker-filesystem-queue')]
-    public function testWorkerDrainsTheFilesystemQueueOnce(): void
+    #[Group('cap:worker-redis')]
+    public function testWorkerDrainsTheRedisQueueOnce(): void
     {
         $files = $this->newFiles(['processing' => ['mode' => 'worker', 'spawn' => 'never']]);
 

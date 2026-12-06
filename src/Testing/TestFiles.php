@@ -6,13 +6,42 @@ namespace Filevora\Testing;
 
 use Filevora\Server\FileService;
 
+/**
+ * SQLite metadata, the shared S3 emulator, and synchronous processing.
+ * Redis comes from LocalStack (a local redis-server, REDIS_URL, or the
+ * full-profile FILEVORA_TEST_REDIS_URL). The call fails when Redis or the
+ * emulator cannot start. The temp directory is removed when the process exits.
+ *
+ * @param array<string, mixed> $options
+ */
 function createTestFiles(array $options = []): FileService
 {
     $dir = sys_get_temp_dir() . '/filevora-php-' . bin2hex(random_bytes(4));
-    mkdir($dir, 0700, true);
+    if (!mkdir($dir, 0700, true) && !is_dir($dir)) {
+        throw new \RuntimeException('Could not create a temp directory for createTestFiles().');
+    }
+    register_shutdown_function(static function () use ($dir): void {
+        if (!is_dir($dir)) {
+            return;
+        }
+        $items = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST,
+        );
+        foreach ($items as $item) {
+            if ($item->isDir() && !$item->isLink()) {
+                @rmdir($item->getPathname());
+                continue;
+            }
+            @unlink($item->getPathname());
+        }
+        @rmdir($dir);
+    });
     $base = [
         'env' => 'test',
-        'storage' => ['driver' => 'filesystem', 'root' => $dir . '/objects'],
+        'storage' => LocalStack::storage($dir . '/objects'),
+        'metadata' => ['mode' => 'stored', 'url' => 'sqlite://' . $dir . '/meta.sqlite'],
+        'queue' => ['redisUrl' => LocalStack::redisUrl()],
         'processing' => ['mode' => 'sync', 'spawn' => 'never'],
         'signingSecret' => 'filevora-test-signing-secret',
     ];

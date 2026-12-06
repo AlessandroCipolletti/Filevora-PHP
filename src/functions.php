@@ -16,8 +16,9 @@ namespace Filevora {
      *
      * Create a Filevora server instance.
      *
-     * Configuration is validated immediately. The database and the object
-     * directory open on the first file operation. No worker is started.
+     * Configuration is validated immediately. A database URL, Redis, and an S3
+     * bucket are required. Storage and the database open on the first file
+     * operation. No worker is started.
      *
      * Pass $env to ignore the process environment (tests do this).
      * Pass a PSR-3 $logger to receive key events (ids and error codes only).

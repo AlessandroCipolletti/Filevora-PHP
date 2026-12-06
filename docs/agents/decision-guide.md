@@ -20,4 +20,6 @@ Before you tell a user a feature is available, read `status` in [capabilities.js
 - `partial`: name the limit in [gaps.md](gaps.md). Do not describe a fuller behaviour than the code implements.
 - `unsupported`: say it is not in this package. `managed` and `hybrid` throw `FEATURE_NOT_AVAILABLE`.
 
+`createFiles` needs a host database (`FILEVORA_DATABASE_URL`), Redis (`REDIS_URL`), and S3. There is no filesystem object store and no filesystem queue. See [install.md](install.md).
+
 The host owns users. Pass a principal into every call. Filevora scopes rows and object keys by `principal.tenantId`.

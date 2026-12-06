@@ -403,8 +403,8 @@ final class DescriptionAutomationTest extends TestCase
     }
 
     /**
-     * Stored metadata is required for descriptions. The full profile already uses PostgreSQL. The
-     * lite profile switches to SQLite.
+     * Descriptions use the host database. The full profile uses PostgreSQL.
+     * The default profile uses the SQLite file from testOptions().
      *
      * @param array<string, mixed> $overrides
      */

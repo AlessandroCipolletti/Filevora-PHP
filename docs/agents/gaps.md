@@ -4,13 +4,11 @@ These are places where the PHP code is incomplete, limited, or easy to over-clai
 
 ## Queue and worker
 
-`config.queue.driver` is the string `bullmq`. The worker does not use BullMQ's Redis key layout.
+`config.queue.driver` is the string `bullmq`. The worker does not use a BullMQ Redis key layout.
 
-With `REDIS_URL` or `FILES_REDIS_URL`, jobs are a Redis list `filevora:queue:wait` with keys `filevora:job:{id}`. The client is built in (RESP over a socket, [src/Worker/Queue.php](../../src/Worker/Queue.php)). It sends `AUTH` (user and password, or password only) and `SELECT` from the URL, and opens one connection per command. It does not support TLS (`rediss://`). `ext-redis` is not required and not used.
+Jobs are a Redis list `filevora:queue:wait` with keys `filevora:job:{id}`. Live progress is `filevora:progress:{fileId}`. Runner PIDs are `filevora:runner:{jobId}`. The client is built in (RESP over a socket, [src/Worker/Queue.php](../../src/Worker/Queue.php)). It sends `AUTH` (user and password, or password only) and `SELECT` from the URL, and opens one connection per command. It does not support TLS (`rediss://`). `ext-redis` is not required and not used. `REDIS_URL` is required.
 
-Without Redis, jobs are `{storageRoot}/.filevora/jobs/{id}.json`, and each job is locked with `flock` while it is reserved. Live encoding progress and active FFmpeg runner PIDs live under `{storageRoot}/.filevora/progress/{fileId}.json` (or `filevora:progress:{fileId}` in Redis).
-
-When `processing.spawn` is `auto` or `on-demand` with filesystem storage, `FileService::ensureWorker()` writes `{storageRoot}/.filevora/worker-config.json` (`0600`), checks the heartbeat lease in `{storageRoot}/.filevora/worker-lease.json`, and spawns a detached background `php bin/filevora worker --detach --config=...` daemon so the HTTP request thread never blocks on encoding. In multi-node or S3/Redis production deployments, run `php bin/filevora worker` under systemd/Supervisor/Docker instead of relying on on-demand local spawning.
+When `processing.spawn` is `auto` or `on-demand`, `FileService::ensureWorker()` writes `{storageRoot}/.filevora/worker-config.json` (`0600`), checks the heartbeat lease in `{storageRoot}/.filevora/worker-lease.json`, and spawns a detached background `php bin/filevora worker --detach --config=...` daemon so the HTTP request thread never blocks on encoding. `storage.root` is that local directory even when object bytes are in S3. In multi-node production, run `php bin/filevora worker` under systemd, Supervisor, or Docker instead of relying on on-demand spawning.
 
 `processing.shutdownGraceMs` is read and stored, but not enforced when stopping the worker loop: on SIGTERM or SIGINT the worker stops after the current job finishes. Cancelling an individual job via `cancelJob($jobId, $ctx)` marks the job `cancelled` and sends `SIGTERM` to any active FFmpeg child PID recorded for that file. See [src/Worker/Worker.php](../../src/Worker/Worker.php) and [src/Worker/Pipeline.php](../../src/Worker/Pipeline.php).
 
@@ -48,13 +46,11 @@ Descriptions run automatically and report progress (see [descriptions.md](descri
 
 ## List and search
 
-`ListQuery::parse` accepts the keys in [docs/agents/list.md](list.md). Applied without a description gate: `type` (including `text`), `visibility`, `preset`, `status`, `filename`, `sizeMin`, `sizeMax`, `mime`, `createdFrom`, `createdTo`, `updatedFrom`, `updatedTo`, `durationMin`, `durationMax`, `widthMin`, `heightMin`, `includeHidden`, `sort`, `order`, `limit`, and `cursor`. `favorited` is the same list, and lite throws `FEATURE_REQUIRES_STORED_MODE`.
+`ListQuery::parse` accepts the keys in [docs/agents/list.md](list.md). Applied without a Gemini key: `type` (including `text`), `visibility`, `preset`, `status`, `filename`, `sizeMin`, `sizeMax`, `mime`, `createdFrom`, `createdTo`, `updatedFrom`, `updatedTo`, `durationMin`, `durationMax`, `widthMin`, `heightMin`, `includeHidden`, `favorited`, `sort`, `order`, `limit`, and `cursor`.
 
-`tags`, `tagsAll`, and `tagCategory` need stored mode and throw `DESCRIPTION_REQUIRES_DATABASE` in lite. They do not need a Gemini key. `q`, `descriptionStatus`, and `hasDescription` need stored mode and `FILEVORA_GEMINI_API_KEY`. Lite throws `DESCRIPTION_REQUIRES_DATABASE`. Stored mode without a key throws `DESCRIPTION_NOT_CONFIGURED`. `q` requires every word to match the short or long description.
+`tags`, `tagsAll`, and `tagCategory` do not need a Gemini key. `q`, `descriptionStatus`, and `hasDescription` need `FILEVORA_GEMINI_API_KEY`. A missing key throws `DESCRIPTION_NOT_CONFIGURED`. `q` requires every word to match the short or long description.
 
-`semanticSearch` reads `cursor`. The cursor is tied to the query, `minScore`, `maxResults`, filters, model, and dimensions. A mismatch throws `SEMANTIC_SEARCH_QUERY_INVALID`. It needs stored mode and a Gemini key. The tests stub the embedding call.
-
-Lite mode does not persist tags. `putEmbedding` throws `DESCRIPTION_REQUIRES_DATABASE`.
+`semanticSearch` reads `cursor`. The cursor is tied to the query, `minScore`, `maxResults`, filters, model, and dimensions. A mismatch throws `SEMANTIC_SEARCH_QUERY_INVALID`. It needs a Gemini key. The tests stub the embedding call. Embeddings are rows in the host database.
 
 ## Safety
 
@@ -86,6 +82,6 @@ Non-production delivery with no signing secret uses the literal `filevora-test-s
 
 `signProxyUrl` is always an HMAC `/content` URL with `Content-Disposition: inline`. `mintDownloadTicket` is an attachment URL whose TTL is 30–600 seconds (default 120). A claim without `disp` stays `attachment`.
 
-Ready `getDeliveryUrls` maps may be cached in Redis under `filevora:delivery:` when `delivery.urlCacheEnabled` is true (the default) and `REDIS_URL` is set. TTL is the smaller of the request TTL and `delivery.urlCacheTtlSeconds` (default 300, allowed 30–86400; anything else becomes 300). The cache is dropped on revoke, visibility change, delete, and when a preset finishes. A Redis error or a missing URL does not fail delivery. `rediss://` is not supported. The cache is off when `FILEVORA_DELIVERY_URL_CACHE_ENABLED` is `0`, `false`, `off`, or `no`.
+Ready `getDeliveryUrls` maps are cached in Redis under `filevora:delivery:` when `delivery.urlCacheEnabled` is true (the default). TTL is the smaller of the request TTL and `delivery.urlCacheTtlSeconds` (default 300, allowed 30–86400; anything else becomes 300). The cache is dropped on revoke, visibility change, delete, and when a preset finishes. A Redis error does not fail delivery. `rediss://` is not supported. The cache is off when `FILEVORA_DELIVERY_URL_CACHE_ENABLED` is `0`, `false`, `off`, or `no`.
 
 HEIC and HEIF need Imagick built with libheif. Otherwise ingest throws `PROCESSOR_UNAVAILABLE`. The image `media-library` ladder is covered by a test. The video and audio ladders are implemented in [src/Processors/MediaLibrary.php](../../src/Processors/MediaLibrary.php) and are not asserted against a real ffmpeg encode. Alpha detection walks a GD thumbnail. A video MIME with no picture size and an audio codec is treated as audio.

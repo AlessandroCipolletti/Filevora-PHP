@@ -61,7 +61,7 @@ filevora
   mcp
   migrate
   cleanup [--dry-run] [--json] [--tenant id]
-  init [--framework plain|laravel|symfony] [--mode lite|stored] [--dry-run] [--json]
+  init [--framework plain|laravel|symfony] [--database-url url] [--dry-run] [--json]
   init --profile local-s3
   worker [--once] [--max-jobs=N] [--max-idle-ms=M] [--config=path]
   --help
@@ -159,11 +159,10 @@ TXT;
     {
         $dir = '.';
         $framework = 'plain';
-        $mode = 'lite';
         $dry = in_array('--dry-run', $args, true);
         $force = in_array('--force', $args, true);
         $profile = null;
-        $database = '';
+        $database = 'sqlite://./.files/filevora.sqlite';
         for ($i = 1; $i < count($args); $i++) {
             $value = $args[$i + 1] ?? '';
             if ($args[$i] === '--dir') {
@@ -172,13 +171,13 @@ TXT;
             if ($args[$i] === '--framework') {
                 $framework = $value;
             }
-            if ($args[$i] === '--mode') {
-                $mode = $value === 'stored' ? 'stored' : 'lite';
+            if ($args[$i] === '--mode' && $value !== '' && $value !== 'stored') {
+                throw \Filevora\fail('INVALID_CONFIG', ['message' => 'init no longer accepts a metadata mode. Set FILEVORA_DATABASE_URL.']);
             }
             if ($args[$i] === '--profile') {
                 $profile = $value;
             }
-            if ($args[$i] === '--database-url') {
+            if ($args[$i] === '--database-url' && $value !== '') {
                 $database = $value;
             }
         }
@@ -203,11 +202,13 @@ services:
     environment:
       MINIO_ROOT_USER: filevora
       MINIO_ROOT_PASSWORD: filevora-secret
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
 YML;
         } else {
-            $env = $mode === 'stored'
-                ? 'FILEVORA_DATABASE_URL=' . ($database !== '' ? $database : 'sqlite://./.files/filevora.sqlite')
-                : '# Omit FILEVORA_DATABASE_URL for lite mode';
+            $env = 'FILEVORA_DATABASE_URL=' . $database . "\nREDIS_URL=redis://127.0.0.1:6379\nFILES_STORAGE_DRIVER=s3\nFILES_S3_BUCKET=filevora\nFILES_S3_REGION=us-east-1\nFILES_S3_ENDPOINT=http://127.0.0.1:9000\nFILES_S3_ACCESS_KEY_ID=filevora\nFILES_S3_SECRET_ACCESS_KEY=filevora-secret\nFILES_S3_FORCE_PATH_STYLE=true\nFILES_SINGLE_HOST_ACK=true";
             $body = <<<PHP
 <?php
 
@@ -250,7 +251,7 @@ PHP;
             }
             file_put_contents($target, $body . ($profile === 'local-s3' ? "\n" : ''));
         }
-        $payload = ['wrote' => $dry ? [] : [$target], 'framework' => $framework, 'mode' => $mode, 'dryRun' => $dry];
+        $payload = ['wrote' => $dry ? [] : [$target], 'framework' => $framework, 'mode' => 'stored', 'dryRun' => $dry];
         fwrite(STDOUT, json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
 
         return 0;

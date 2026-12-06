@@ -68,25 +68,18 @@ final class SqlStoreServerTest extends TestCase
             isset($parts['pass']) ? rawurldecode($parts['pass']) : null,
             [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION],
         );
-        foreach (['filevora_asset_embeddings', 'filevora_asset_tags', 'filevora_asset_versions', 'filevora_assets'] as $table) {
+        foreach (['filevora_asset_embeddings', 'filevora_asset_favorites', 'filevora_asset_tags', 'filevora_asset_versions', 'filevora_assets'] as $table) {
             $pdo->exec('DROP TABLE IF EXISTS ' . $table);
         }
     }
 
     private function storedFiles(string $url, ?string $schema): \Filevora\Server\FileService
     {
-        $metadata = ['mode' => 'stored', 'url' => $url];
-        if ($schema !== null) {
-            $metadata['schema'] = $schema;
-        }
+        $metadata = ['mode' => 'stored', 'url' => $url, 'schema' => $schema ?? 'filevora'];
 
-        return createFiles([
-            'env' => 'test',
-            'storage' => ['driver' => 'filesystem', 'root' => $this->tempDir('filevora-sql') . '/objects'],
+        return createFiles($this->testOptions([
             'metadata' => $metadata,
-            'processing' => ['mode' => 'sync', 'spawn' => 'never'],
-            'signingSecret' => 'filevora-test-signing-secret',
-        ], ['FILES_ENV' => 'test']);
+        ]), ['FILES_ENV' => 'test']);
     }
 
     private function assertStoredRoundTrip(\Filevora\Server\FileService $files): void

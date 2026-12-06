@@ -4,15 +4,16 @@ declare(strict_types=1);
 
 namespace Filevora\Tests\Support;
 
+use Filevora\Testing\LocalStack;
+
 /**
- * Chooses the infrastructure a test instance runs on.
+ * Infrastructure for one test instance.
  *
- * - Default profile (`FILEVORA_TEST_PROFILE` unset): lite metadata and the filesystem queue.
- *   Needs nothing beyond PHP, so `composer test` works on any machine.
- * - `FILEVORA_TEST_PROFILE=full`: stored metadata on PostgreSQL (a fresh schema per instance)
- *   and the Redis queue. `docker compose run --rm tests` sets this and starts the services.
- *
- * URLs come from FILEVORA_TEST_POSTGRES_URL and FILEVORA_TEST_REDIS_URL.
+ * Every instance uses stored metadata, Redis, and the shared S3 emulator.
+ * The default profile stores metadata in a SQLite file under the instance
+ * directory. FILEVORA_TEST_PROFILE=full uses a fresh PostgreSQL schema and
+ * FILEVORA_TEST_REDIS_URL. Object bytes always go to the S3 emulator.
+ * storage.root stays a local directory for the worker lease.
  */
 final class TestStack
 {
@@ -31,19 +32,24 @@ final class TestStack
 
     public static function redisUrl(): string
     {
-        return (string) getenv('FILEVORA_TEST_REDIS_URL');
+        return LocalStack::redisUrl();
+    }
+
+    public static function s3Endpoint(): string
+    {
+        return LocalStack::s3Endpoint();
     }
 
     /**
-     * Metadata options for one new instance. A new PostgreSQL schema is reserved for it and
-     * dropped by dropSchemas().
+     * Metadata options for one new instance. A PostgreSQL schema is reserved
+     * in the full profile and dropped by dropSchemas().
      *
      * @return array<string, mixed>
      */
-    public static function metadata(): array
+    public static function metadata(string $directory): array
     {
         if (!self::isFull()) {
-            return [];
+            return ['mode' => 'stored', 'url' => 'sqlite://' . $directory . '/meta.sqlite'];
         }
         $url = self::postgresUrl();
         if ($url === '') {
@@ -55,24 +61,24 @@ final class TestStack
         return ['mode' => 'stored', 'url' => $url, 'schema' => $schema];
     }
 
+    /**
+     * @return array<string, mixed>
+     */
+    public static function storage(string $localRoot): array
+    {
+        return LocalStack::storage($localRoot);
+    }
+
     /** @return array<string, mixed> */
     public static function queue(): array
     {
-        if (!self::isFull() || self::redisUrl() === '') {
-            return [];
-        }
-
         return ['redisUrl' => self::redisUrl()];
     }
 
     /** Empties the shared Redis database so one test never sees another test's jobs. */
     public static function resetRedis(): void
     {
-        $url = self::isFull() ? self::redisUrl() : '';
-        if ($url === '') {
-            return;
-        }
-        RedisServer::flush($url);
+        LocalStack::flushRedis();
     }
 
     public static function dropSchemas(): void

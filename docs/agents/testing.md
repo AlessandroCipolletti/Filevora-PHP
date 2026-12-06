@@ -13,17 +13,18 @@ composer docker:down     # docker compose down -v
 [docker-compose.yml](../../docker-compose.yml) starts Postgres 16, Redis 7, and MySQL 8 (no published ports, data on tmpfs) plus a `tests` container built from [docker/Dockerfile](../../docker/Dockerfile) (PHP 8.4 CLI with ffmpeg, poppler, qpdf, gd, pcntl, pdo_pgsql, pdo_mysql). Build with another PHP version with `PHP_VERSION=8.2 docker compose build tests`. The container sets `FILEVORA_TEST_PROFILE=full`, so [tests/Support/TestStack.php](../../tests/Support/TestStack.php) makes every `newFiles()` / `testOptions()` instance use:
 
 - stored metadata on PostgreSQL, with a fresh schema per instance (dropped in `tearDown`);
-- the Redis queue (flushed in `setUp`).
+- the Redis queue from `FILEVORA_TEST_REDIS_URL` (flushed in `setUp`);
+- the shared path-style S3 emulator (bucket `filevora-test`). `storage.root` is still a temp directory for the worker lease.
 
-Fallback on the host (lite profile, only PHP needed):
+On the host the same three services are required. There is no lite fallback:
 
 ```bash
 composer install
-composer test        # PHPUnit
+composer test        # PHPUnit. Needs redis-server on PATH, or a reachable REDIS_URL
 composer check       # php-cs-fixer dry run, PHPStan level 5, and PHPUnit
 ```
 
-The lite profile uses lite metadata and the filesystem queue. Redis tests start a local `redis-server` when it is on `PATH`. The PostgreSQL and MySQL tests skip unless `FILEVORA_TEST_POSTGRES_URL` or `FILEVORA_TEST_MYSQL_URL` is set. S3 tests start a path-style emulator (`tests/Support/s3-emulator-router.php`) with `php -S`. Media tests include a portable `proc_open` stub plus real `ffmpeg`/`ffprobe` suites that run when those binaries are on `PATH`. A change to upload, delivery, HTTP, presets, config, storage, worker, or webhooks is not done until `composer check` exits 0, preferably in Docker.
+The default profile stores metadata in a SQLite file under the instance temp directory. Redis is a process-local `redis-server` when that binary is on `PATH`, otherwise `REDIS_URL` or `FILES_REDIS_URL` when it answers `PING`. If none of those work the suite throws and names `composer docker:check`. Object bytes go to the same S3 emulator (`tests/Support/s3-emulator-router.php` via `php -S`). The PostgreSQL and MySQL tests skip unless `FILEVORA_TEST_POSTGRES_URL` or `FILEVORA_TEST_MYSQL_URL` is set. Media tests include a portable `proc_open` stub plus real `ffmpeg`/`ffprobe` suites that run when those binaries are on `PATH`. A change to upload, delivery, HTTP, presets, config, storage, worker, or webhooks is not done until `composer check` exits 0, preferably in Docker.
 
 ## Layout
 
@@ -34,13 +35,13 @@ The lite profile uses lite metadata and the filesystem queue. Redis tests start 
 | `tests/Feature/UploadLifecycleTest.php` | Upload, parts, checksum, idempotency, list, delivery, revoke, visibility, PDF text |
 | `tests/Feature/HttpHandlerTest.php` | PSR-15 handler: health, auth, session flow, tenant from headers only |
 | `tests/Feature/StoredModeTest.php` | SQLite stored mode, asset id listing, doctor |
-| `tests/Feature/StreamingTest.php` | `openRange` exact bytes, streamed writes and reads of a 3 MiB object, the byte cap in `Streams::copy` |
-| `tests/Feature/WorkerTest.php` | `Worker::run(once: true)` drains the filesystem queue |
-| `tests/Feature/ProgressSseAndAsyncWorkerTest.php` | Detached auto-spawned background worker, cross-process `LiteStore` sync, live SSE `text/event-stream` progress & ETA, and `Accept: application/json` negotiation |
+| `tests/Feature/StreamingTest.php` | S3 `openRange` exact bytes, streamed writes and reads of a 3 MiB object, the byte cap in `Streams::copy` |
+| `tests/Feature/WorkerTest.php` | `Worker::run(once: true)` drains the Redis queue |
+| `tests/Feature/ProgressSseAndAsyncWorkerTest.php` | Detached auto-spawned background worker, cross-process database sync, live SSE `text/event-stream` progress and ETA, and `Accept: application/json` negotiation |
 | `tests/Feature/FfmpegEncodingTest.php` | Live FFmpeg `-progress pipe:1` streaming via portable stub binary + real `ffmpeg`/`ffprobe` multi-version video (`thumbnail`, `optimized`, `hd`) and audio (`waveform`, `waveform-json`) encoding |
 | `tests/Feature/WebhookTest.php` | Signed delivery, retryable 5xx, rejected 4xx, transport failure, with a fake PSR-18 client |
 | `tests/Unit/ExplainAndWebhookSignatureTest.php` | `explainError` (code never changes, failing explainer ignored) and `verifyWebhookSignature` (tampering, wrong secret, stale timestamp) |
-| `tests/Feature/DescriptionAutomationTest.php` | Automatic descriptions on every processing path (default preset, global flag, URL import, transform, merge and split when qpdf or gs exists, sync and worker mode), idempotency, failure and retry, the `description` progress block, SSE end rule, and signed `description.*` webhooks. Gemini is a PSR-18 stub. Runs on SQLite in the lite profile and PostgreSQL in the full profile |
+| `tests/Feature/DescriptionAutomationTest.php` | Automatic descriptions on every processing path (default preset, global flag, URL import, transform, merge and split when qpdf or gs exists, sync and worker mode), idempotency, failure and retry, the `description` progress block, SSE end rule, and signed `description.*` webhooks. Gemini is a PSR-18 stub. Runs on SQLite in the default profile and PostgreSQL in the full profile |
 | `tests/Unit/ProgressSnapshotTest.php` | `Snapshot::description` and `Snapshot::isFinal` rules |
 | `tests/Feature/S3StorageTest.php` | `S3Storage` over the emulator: put, get, HEAD, ranges, `openRead`/`openRange`, a 3 MiB file checksum, list, delete, multipart with presigned part URLs, presigned PUT |
 | `tests/Feature/RedisQueueTest.php` | RESP queue against a real `redis-server`: push, reserve (no double claim), ack, shared progress, and a worker draining an upload |
@@ -61,7 +62,7 @@ $ctx = ['principal' => ['id' => 'user-1', 'tenantId' => 'acme']];
 $uploaded = uploadBytes($files, 'photo.png', 'image/png', samplePng(), $ctx, ['preset' => 'thumbnail']);
 ```
 
-`createTestFiles()` sets `env` to `test`, filesystem storage in a new temp directory, `processing.mode` to `sync`, `spawn` to `never`, and the test signing secret. It passes an explicit env array, so the developer's `FILEVORA_DATABASE_URL` cannot switch the instance into stored mode.
+`createTestFiles()` sets `env` to `test`, stored SQLite in a new temp directory, the shared S3 emulator, Redis from the same rules as the suite, `processing.mode` to `sync`, `spawn` to `never`, and the test signing secret. It passes an explicit env array, so the developer's process environment is ignored. Redis and the emulator must be available or the call throws. The temp directory is removed when the PHP process exits.
 
 `processing.mode = sync` outside `env = test` throws `INVALID_CONFIG`. Do not use sync in production examples.
 

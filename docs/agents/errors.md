@@ -11,7 +11,7 @@ Do not invent a code. The catalog is [src/Errors/Catalog.php](../../src/Errors/C
 | `UNAUTHORIZED` | 401 | auth | no | No principal |
 | `FORBIDDEN` | 403 | auth | no | `authorize` returned false, or public files are disabled |
 | `NOT_FOUND` | 404 | internal | no | Session or other missing row in this tenant |
-| `ASSET_NOT_FOUND` | 404 | storage | no | Missing, deleted, or aborted asset |
+| `ASSET_NOT_FOUND` | 404 | storage | no | The id is missing from `filevora_assets` for this tenant. Redis is not an asset registry |
 | `QUOTA_EXCEEDED` | 429 | quota | no | Tenant quota on session create |
 | `FILE_TOO_LARGE` | 413 | upload | no | Over `maxFileBytes` or over 10000 parts |
 | `UNSUPPORTED_MIME` | 415 | upload | no | MIME not on the allow-list |
@@ -36,15 +36,15 @@ Do not invent a code. The catalog is [src/Errors/Catalog.php](../../src/Errors/C
 | `INVALID_RECIPE` | 400 | processing | no | Unknown job type, pixel cap, or video too long |
 | `JOB_VERSION_UNSUPPORTED` | 409 | processing | no | `schemaVersion` greater than 1, except describe, retention, webhook, and `test.hold` |
 | `CANCELLED` | 409 | processing | no | Job cancelled |
-| `FEATURE_NOT_AVAILABLE` | 501 | config | no | Managed provider, managed storage, or cloud processing |
-| `FEATURE_REQUIRES_STORED_MODE` | 400 | config | no | `listAssetIds` or `migrate` in lite mode |
-| `INVALID_CONFIG` | 500 | config | no | Bad options, missing upload fields, bad range |
-| `UNSAFE_PRODUCTION_CONFIG` | 500 | config | no | Production filesystem or SQLite without the single-host acknowledgement |
+| `FEATURE_NOT_AVAILABLE` | 501 | config | no | Managed provider, managed storage, or cloud processing. Use your own database, Redis, and S3 |
+| `FEATURE_REQUIRES_STORED_MODE` | 400 | config | no | The call needs the host database. Set `FILEVORA_DATABASE_URL` |
+| `INVALID_CONFIG` | 500 | config | no | Bad options, missing database, Redis, or bucket, missing upload fields, bad range |
+| `UNSAFE_PRODUCTION_CONFIG` | 500 | config | no | Production SQLite without `singleHostAcknowledged`. Object storage is S3 |
 | `RETENTION_POLICY_UNSAFE` | 400 | config | no | Retention on without an age or unused rule |
-| `LIST_QUERY_INVALID` | 400 | config | no | Bad list parameter, or description filters without stored mode and a Gemini key |
+| `LIST_QUERY_INVALID` | 400 | config | no | Bad list parameter |
 | `DESCRIPTION_FAILED` | 500 | processing | no | Progress and webhook `description.errorCode` when a description ends `failed`. Never thrown. The asset stays `ready` |
 | `DESCRIPTION_NOT_CONFIGURED` | 422 | config | no | No `FILEVORA_GEMINI_API_KEY` |
-| `DESCRIPTION_REQUIRES_DATABASE` | 422 | config | no | Descriptions or semantic search in lite mode |
+| `DESCRIPTION_REQUIRES_DATABASE` | 422 | config | no | Descriptions are stored in the host database. Set `FILEVORA_DATABASE_URL` |
 | `SEMANTIC_SEARCH_QUERY_INVALID` | 400 | config | no | Bad search field |
 | `EMBEDDING_UNAVAILABLE` | 503 | processing | yes | Gemini embedding failed |
 | `WEBHOOK_REJECTED` | 400 | config | no | Target or per-upload webhook rejected |
